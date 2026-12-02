@@ -1,0 +1,33 @@
+# Keeps the "Changelog for upcoming version" issue current with the release notes git-sv writes from the commits since the last tag.
+when:
+  - event: push
+    branch: ${CI_REPO_DEFAULT_BRANCH}
+
+clone:
+  git:
+    image: codefloe.com/crow-plugins/clone:1.2.3
+    settings:
+      tags: true
+
+labels:
+  agent: thumper
+
+steps:
+  'Upcoming changelog':
+    image: reg.ricochet.rs/docker.io/thegeeklab/git-sv:3.0.7
+    environment:
+      GH_TOKEN:
+        from_secret: ricochet_issue_token
+    commands:
+      - apk add -q --no-cache jq github-cli
+      - |
+        set -eu
+        RELEASE_NOTES=$(git sv rn)
+        echo "$RELEASE_NOTES"
+        ISSUE_NUMBER=$(gh issue list --repo "${CI_REPO}" --json number --state open --search "Changelog for upcoming version in:title" | jq -r '.[0].number // empty')
+
+        if [ -z "$ISSUE_NUMBER" ]; then
+          gh issue create --repo "${CI_REPO}" --title "Changelog for upcoming version" --body "$RELEASE_NOTES"
+        else
+          gh issue edit "$ISSUE_NUMBER" --repo "${CI_REPO}" --body "$RELEASE_NOTES"
+        fi
