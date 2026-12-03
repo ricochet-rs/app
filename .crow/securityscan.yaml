@@ -1,0 +1,37 @@
+# Scans Cargo.lock with trivy and writes the findings into the "Vulnerability dashboard" issue.
+# Runs from the `securityscan` cron in the repository's Crow settings, or by hand.
+when:
+  - event: cron
+    cron: securityscan
+  - event: manual
+
+labels:
+  agent: thumper
+
+steps:
+  'Scan dependencies':
+    image: reg.ricochet.rs/docker.io/aquasec/trivy:0.74.0
+    environment:
+      TRIVY_DISABLE_VEX_NOTICE: true
+    commands:
+      - trivy fs --format template --template @scripts/trivy-markdown.tpl --skip-dirs target . > scan.md
+      - cat scan.md
+
+  'Update the dashboard issue':
+    image: reg.ricochet.rs/docker.io/library/alpine:3.24
+    depends_on:
+      - 'Scan dependencies'
+    environment:
+      GH_TOKEN:
+        from_secret: ricochet_issue_token
+    commands:
+      - apk add -q --no-cache github-cli
+      - |
+        set -eu
+        ISSUE_NUMBER=$(gh issue list --repo "${CI_REPO}" --json number --state open --search "Vulnerability dashboard in:title" --jq '.[0].number // empty')
+
+        if [ -z "$ISSUE_NUMBER" ]; then
+          gh issue create --repo "${CI_REPO}" --title "Vulnerability dashboard" --body-file scan.md
+        else
+          gh issue edit "$ISSUE_NUMBER" --repo "${CI_REPO}" --body-file scan.md
+        fi
