@@ -3,7 +3,7 @@
   "extends": ["github>ricochet-rs/renovate-config"],
   "packageRules": [
     {
-      "description": "wry pins webkit2gtk 2.0.1, which links gtk 0.18, and only one gtk-sys may link gtk-3.",
+      "description": "wry pins webkit2gtk 2.0.2, which links gtk 0.18, and only one gtk-sys may link gtk-3.",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["gtk"],
       "allowedVersions": "<0.19"

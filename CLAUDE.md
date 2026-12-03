@@ -122,6 +122,7 @@ Ricochet installs whichever tarball the app copies, but reinstalls renv only whe
 ## CI
 
 Run git-sv, commitlint, tests and the Linux and Windows builds in Crow on the Linux agent.
+Keep a cron named `securityscan` in the repository's Crow settings, because `securityscan.yaml` runs the trivy scan only on that cron's name.
 Build the `.dmg` with GitHub Actions in `.github/workflows/mac.yml`, because Crow's Apple Silicon agent sandboxes each step and `hdiutil` can't attach a disk image there.
 The repository is private, so every run of `mac.yml` bills macOS minutes; it runs on each pushed `v*` tag and can be rerun for a tag from the Actions tab.
 `mac.yml` starts on the tag push, not on the release, and waits for Crow's release before it uploads, because Crow only edits a release that already exists and GitHub fires no `published` event for that.
