@@ -1,11 +1,17 @@
-use super::{LABEL, Service};
+#[cfg(any(target_os = "linux", test))]
+use super::LABEL;
+use super::Service;
 use crate::error::{AppError, Result};
+#[cfg(any(target_os = "linux", test))]
 use crate::paths::Paths;
 use crate::shell::Shell;
-use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", test))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", test))]
 /// A systemd user unit, which systemd starts at login and restarts when it fails.
 /// It works through a `Shell`, so it manages this computer or one reached over SSH.
 pub struct UserUnit {
@@ -13,6 +19,7 @@ pub struct UserUnit {
     shell: Arc<dyn Shell>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl UserUnit {
     pub fn new(paths: Arc<Paths>, shell: Arc<dyn Shell>) -> Self {
         Self { paths, shell }
@@ -49,10 +56,12 @@ fn quote(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn render(paths: &Paths, extra: &[(String, String)]) -> String {
     let local_bin = paths.user_home.join(".local/bin");
     let uv_pythons = paths.user_home.join(".local/share/uv/python");
@@ -88,6 +97,7 @@ fn render(paths: &Paths, extra: &[(String, String)]) -> String {
     )
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Service for UserUnit {
     fn write_job(&self, environment: &[(String, String)]) -> Result<bool> {
         self.shell.create_dir_all(&self.paths.sandbox_home)?;
@@ -139,6 +149,115 @@ impl Service for UserUnit {
         self.stop()?;
         if self.shell.read(&self.unit())?.is_some() {
             self.shell.remove(&self.unit())?;
+            self.checked(&["daemon-reload"])?;
+        }
+        Ok(())
+    }
+}
+
+/// The `ricochet-server.service` system unit the `.deb` and `.rpm` packages install, run through a root `shell`.
+/// The app adds only a drop-in with the proxy, so a package upgrade keeps its own unit.
+pub struct PackagedUnit {
+    shell: Arc<dyn Shell>,
+}
+
+pub const PACKAGED_UNIT: &str = "ricochet-server.service";
+
+impl PackagedUnit {
+    pub fn new(shell: Arc<dyn Shell>) -> Self {
+        Self { shell }
+    }
+
+    pub fn drop_in() -> PathBuf {
+        PathBuf::from(format!(
+            "/etc/systemd/system/{PACKAGED_UNIT}.d/ricochet-app.conf"
+        ))
+    }
+
+    /// Whether the package installed the unit yet.
+    fn exists(&self) -> bool {
+        self.shell
+            .run("systemctl", &["cat", PACKAGED_UNIT])
+            .is_ok_and(|result| result.success)
+    }
+
+    fn checked(&self, arguments: &[&str]) -> Result<()> {
+        let result = self.shell.run("systemctl", arguments)?;
+        if result.success {
+            Ok(())
+        } else {
+            Err(AppError::Service(result.output()))
+        }
+    }
+}
+
+fn render_drop_in(environment: &[(String, String)]) -> String {
+    let lines: Vec<String> = environment
+        .iter()
+        .map(|(name, value)| format!("Environment={}", quote(&format!("{name}={value}"))))
+        .collect();
+    format!("[Service]\n{}\n", lines.join("\n"))
+}
+
+impl Service for PackagedUnit {
+    fn write_job(&self, environment: &[(String, String)]) -> Result<bool> {
+        let file = Self::drop_in();
+        let existing = self.shell.read_text(&file)?;
+        if environment.is_empty() {
+            if existing.is_none() {
+                return Ok(false);
+            }
+            self.shell.remove(&file)?;
+        } else {
+            let contents = render_drop_in(environment);
+            if existing.as_deref() == Some(contents.as_str()) {
+                return Ok(false);
+            }
+            // Readable by root only, because the proxy can hold a password.
+            self.shell.write(&file, contents.as_bytes(), true)?;
+        }
+        self.checked(&["daemon-reload"])?;
+        Ok(true)
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.shell
+            .run(
+                "systemctl",
+                &["show", "--property=ActiveState", "--value", PACKAGED_UNIT],
+            )
+            .is_ok_and(|result| {
+                matches!(result.stdout.trim(), "active" | "activating" | "reloading")
+            })
+    }
+
+    fn start(&self) -> Result<()> {
+        self.checked(&["enable", "--now", PACKAGED_UNIT])
+    }
+
+    fn stop(&self) -> Result<()> {
+        if !self.exists() {
+            return Ok(());
+        }
+        self.checked(&["disable", "--now", PACKAGED_UNIT])?;
+        for _ in 0..40 {
+            if !self.is_loaded() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Ok(())
+    }
+
+    fn restart(&self) -> Result<()> {
+        self.checked(&["restart", PACKAGED_UNIT])
+    }
+
+    /// Stops the unit and deletes the app's drop-in; removing the package deletes the unit itself.
+    fn remove(&self) -> Result<()> {
+        self.stop()?;
+        if self.shell.read(&Self::drop_in())?.is_some() {
+            self.shell.remove(&Self::drop_in())?;
             self.checked(&["daemon-reload"])?;
         }
         Ok(())
@@ -208,7 +327,7 @@ mod tests {
     fn writing_the_job_reloads_systemd_once() {
         let shell = Arc::new(FakeShell::default());
         let unit = UserUnit::new(
-            Arc::new(Paths::linux("/home/someone".into())),
+            Arc::new(Paths::under("/home/someone".into())),
             shell.clone(),
         );
 
@@ -231,11 +350,29 @@ mod tests {
     fn removing_the_job_stops_it_and_deletes_the_unit() {
         let shell = Arc::new(FakeShell::default());
         let unit = UserUnit::new(
-            Arc::new(Paths::linux("/home/someone".into())),
+            Arc::new(Paths::under("/home/someone".into())),
             shell.clone(),
         );
         unit.write_job(&[]).unwrap();
         unit.remove().unwrap();
+        assert!(shell.files.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_packaged_unit_gets_the_proxy_through_a_private_drop_in() {
+        let shell = Arc::new(FakeShell::default());
+        let unit = PackagedUnit::new(shell.clone());
+        assert!(!unit.write_job(&[]).unwrap(), "no proxy writes no drop-in");
+        let proxy = [("HTTPS_PROXY".to_owned(), "http://u:p@proxy:3128".to_owned())];
+        assert!(unit.write_job(&proxy).unwrap());
+        assert!(!unit.write_job(&proxy).unwrap());
+        let files = shell.files.lock().unwrap().clone();
+        let text = String::from_utf8(files[&PackagedUnit::drop_in()].clone()).unwrap();
+        assert_eq!(
+            text,
+            "[Service]\nEnvironment=\"HTTPS_PROXY=http://u:p@proxy:3128\"\n"
+        );
+        assert!(unit.write_job(&[]).unwrap());
         assert!(shell.files.lock().unwrap().is_empty());
     }
 }

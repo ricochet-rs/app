@@ -36,6 +36,14 @@ impl Release {
         )
     }
 
+    /// The URL of the Linux package `file` for this release.
+    pub fn package_url(&self, file: &str) -> String {
+        format!(
+            "https://s3.eu-central-003.backblazeb2.com/ricochet-server/{}/{file}",
+            self.version
+        )
+    }
+
     pub fn latest() -> Result<Self> {
         #[derive(Deserialize)]
         struct Index {

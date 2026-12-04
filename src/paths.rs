@@ -3,6 +3,7 @@ use std::path::PathBuf;
 /// Where the app installs ricochet-server and where the server keeps its data.
 #[derive(Clone, Debug)]
 pub struct Paths {
+    #[cfg_attr(windows, allow(dead_code))]
     pub user_home: PathBuf,
     pub binary: PathBuf,
     pub home: PathBuf,
@@ -12,6 +13,7 @@ pub struct Paths {
     pub stderr: PathBuf,
     pub renv: PathBuf,
     /// `HOME` for ricochet-server and its content, inside the one folder the sandbox lets them write.
+    #[cfg_attr(windows, allow(dead_code))]
     pub sandbox_home: PathBuf,
     /// The app's own files, outside every folder the sandbox lets content read.
     pub app_support: PathBuf,
@@ -60,10 +62,25 @@ impl Paths {
         Self::with_app_support(user_home, app_support)
     }
 
-    /// The paths on a Linux computer reached over SSH, where this app keeps nothing of its own.
-    pub fn linux(user_home: PathBuf) -> Self {
-        let app_support = user_home.join(".local/share/ricochet-app");
-        Self::with_app_support(user_home, app_support)
+    /// The paths the `.deb` and `.rpm` packages install to on a Linux server, where this app keeps nothing of its own.
+    pub fn packaged() -> Self {
+        let root = PathBuf::from("/var/lib/ricochet");
+        let home = root.join("data");
+        let log = PathBuf::from("/var/log/ricochet.log");
+        Self {
+            user_home: PathBuf::from("/root"),
+            binary: PathBuf::from("/usr/bin/ricochet"),
+            config: root.join("ricochet-config.toml"),
+            logs: home.join("logs"),
+            stdout: log.clone(),
+            stderr: log,
+            renv: home.join("vendor/r/renv.tar.gz"),
+            sandbox_home: home.clone(),
+            app_support: root.clone(),
+            app_log: root.join("ricochet-app.log"),
+            launcher: PathBuf::from("/usr/bin/ricochet"),
+            home,
+        }
     }
 
     fn with_app_support(user_home: PathBuf, app_support: PathBuf) -> Self {

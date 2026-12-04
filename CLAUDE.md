@@ -40,6 +40,9 @@ Probe the proxy port only when the person changed it, before stopping the server
 Pick ricochet's internal ports at random from the dynamic range 49152 to 65535, never 3000 and 3001, because other development servers hold those.
 Keep the ports already saved in `[network]` when saving, because ricochet holds them while it runs, and move a taken one only on this computer, in `LocalBackend::move_taken_ports` while ricochet is stopped.
 Stop ricochet on this computer when the app quits, start it again at launch, and leave it running when the app quits to relaunch its update.
+Install ricochet on an SSH host from its `.deb` or `.rpm` only after the person confirms the download and then the install on the review step, because a single action must never put a root system service on a server.
+Add only a drop-in to the package's `ricochet-server.service`, never a unit of the app's own, so a package upgrade keeps its unit.
+Run every command on an SSH host as root through `SshShell::script`, feeding a sudo password to `sudo -k -S` on stdin and keeping it in memory only, because the package's config, data, and unit belong to root.
 Give the SSH tunnel its own connection with `ControlPath=none`, because a shared control master takes over the forward, lets `ssh` exit, and keeps the port after the app quits.
 Start the server on Windows through a `Run` entry under `HKCU` and `ricochet-launcher.exe`, because that needs no admin rights, and the launcher hides the console window and restarts the server after a crash.
 Spawn every process through `command::new`, because Windows flashes a console window for each console program the app runs.
@@ -58,8 +61,8 @@ Sort R repositories by name when saving, because ricochet reads them in name ord
 
 Keep each managed machine's proxy in `[desktop.proxy]` of its `ricochet-config.toml`, a table ricochet ignores, because ricochet has no proxy setting and a remote host can sit behind a different proxy than this computer.
 Write nothing for the system choice, so a config without the table follows the machine's own settings.
-Give ricochet's service `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` in both cases, through the launchd job, the systemd unit or the Windows launcher's `--env` arguments, because launchd, systemd and the `Run` entry start it without the proxy variables of a shell, and R, Python and Git read them from the environment.
-Keep the proxy out of command lines and world-readable files, because its URL can hold a password: write the launchd job and the systemd unit readable by their owner only, and hand it to a remote install through stdin.
+Give ricochet's service `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` in both cases, through the launchd job, the systemd unit, the package unit's drop-in on an SSH host or the Windows launcher's `--env` arguments, because launchd, systemd and the `Run` entry start it without the proxy variables of a shell, and R, Python and Git read them from the environment.
+Keep the proxy out of command lines and world-readable files, because its URL can hold a password: write the launchd job, the systemd unit and the drop-in readable by their owner only, and hand it to a remote install through stdin.
 Always put `localhost`, `127.0.0.1` and `::1` in `NO_PROXY`, and reach ricochet's health check without a proxy, because the app and ricochet talk to each other on this machine.
 Read the system proxy from `scutil --proxy` on macOS, the `Internet Settings` registry key on Windows, and `HTTPS_PROXY` elsewhere, including a login shell on an SSH host; PAC files aren't read.
 Keep the app's own proxy in `settings.json` next to `servers.json`, readable by its owner only, and show it in the **App settings** dialog, which the server menu opens, because the app may need a proxy to reach a server before any machine is set up.
@@ -97,7 +100,7 @@ Keep Cut, Copy, Paste and Select All in the app's Edit menu as `MenuItem::os_act
 Leave the web UI out of the workspace while the **App settings** dialog shows, rather than covering it, because the server menu uncovers the web UI when it closes, after the item that opened the dialog has run.
 Hand only `http` and `https` links from the webview to the browser, because content on the server can ask to open any URL.
 Keep the webview's cookies and storage in the app's data folder, because WebView2 can't write next to the program.
-Open a managed SSH server's tunnel through `Backend::reach_dashboard` before showing its web UI, because the server answers on `localhost` only while the tunnel is up.
+Show an SSH host's web UI at the public address the person entered, and open a tunnel through `Backend::reach_dashboard` only when they chose one instead, because the app recommends a reverse proxy and never forwards a port unasked.
 Link the AppImage against the system's GTK and WebKitGTK instead of bundling them, because WebKitGTK starts helper processes from fixed paths and needs the system's GLib.
 
 ## Uninstall

@@ -110,12 +110,12 @@ pub struct SetupView {
     instance_subscriptions: Vec<Subscription>,
     /// The count of config reads from the computer being managed that the fields already show.
     seen_generation: u64,
-    /// Whether to keep a remote ricochet running after you log out of that computer.
-    keep_running: bool,
     page_scroll: ScrollHandle,
     machine_scroll: ScrollHandle,
     explorer_scroll: ScrollHandle,
     host_input: Entity<InputState>,
+    /// The sudo password of the SSH host being connected to, which the app keeps only in memory.
+    password_input: Entity<InputState>,
     /// The machine picked on the install location step, or `None` for the one managed now.
     target_choice: Option<Connection>,
     /// The first-run screen being shown, or `None` once setup is behind you.
@@ -178,6 +178,11 @@ impl SetupView {
         let log_following = std::rc::Rc::new(std::cell::Cell::new(true));
         let host_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("my-server or user@host"));
+        let password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("sudo password")
+                .masked(true)
+        });
         let dashboard = cx.new(|cx| DashboardView::new(server.clone(), window, cx));
         let showing_added = dashboard.read(cx).added_server().is_some();
         let mut view = Self {
@@ -187,11 +192,11 @@ impl SetupView {
             app_settings: None,
             instance_subscriptions: Vec::new(),
             seen_generation: 0,
-            keep_running: true,
             page_scroll: ScrollHandle::default(),
             machine_scroll: ScrollHandle::default(),
             explorer_scroll: ScrollHandle::default(),
             host_input,
+            password_input,
             target_choice: None,
             section: SetupSection::Authentication,
             users_tab: UsersTab::Settings,
@@ -708,7 +713,7 @@ impl SetupView {
         let server = self.server.read(cx);
         if target != server.connection {
             self.server
-                .update(cx, |server, cx| server.switch(target, cx));
+                .update(cx, |server, cx| server.switch(target, None, cx));
         } else if !server.is_configured {
             self.onboarding = Some(Step::Welcome);
         }
@@ -842,9 +847,8 @@ impl SetupView {
         }
         self.submitted = true;
         let config = self.config.clone();
-        let keep_running = self.keep_running && self.server.read(cx).connection.is_remote();
         self.server
-            .update(cx, |server, cx| server.set_up(config, keep_running, cx));
+            .update(cx, |server, cx| server.set_up(config, cx));
     }
 
     fn save_title(&self, cx: &App) -> &'static str {
@@ -1900,16 +1904,58 @@ impl SetupView {
         } else {
             format!("ricochet will be available at {local_url}.")
         };
+        let controller = self.server.read(cx);
+        let remote_host = controller
+            .connection
+            .is_remote()
+            .then(|| controller.connection.name());
         let install = (!installed).then(|| {
             let server = self.server.clone();
+            let remote = remote_host.is_some();
             h_flex().child(
                 Button::new("install")
                     .icon(ph("download-simple"))
                     .child(prose("Install ricochet"))
                     .primary()
                     .small()
-                    .on_click(move |_, _, cx| server.update(cx, |server, cx| server.install(cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // An SSH host installs only after you confirm the package and the download on the review step.
+                        if remote {
+                            this.onboarding = Some(Step::Review);
+                            cx.notify();
+                        } else {
+                            server.update(cx, |server, cx| server.install(cx));
+                        }
+                    })),
             )
+        });
+        let access = remote_host.filter(|_| installed).map(|host| {
+            let description = match self.server.read(cx).access() {
+                Some(crate::connections::Access::Address { url }) => {
+                    format!("This app opens ricochet on {host} at {url}.")
+                }
+                Some(crate::connections::Access::Tunnel) => format!(
+                    "This app reaches ricochet on {host} through an SSH tunnel while it runs."
+                ),
+                None => format!("Choose how this app reaches ricochet on {host}."),
+            };
+            let server = self.server.clone();
+            card(cx).child(setting_row(
+                "Reach ricochet",
+                false,
+                Some(description),
+                h_flex().child(
+                    Button::new("change-access")
+                        .label("Change")
+                        .outline()
+                        .small()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            server.update(cx, |server, cx| server.set_access(None, cx));
+                            this.show_content(cx);
+                        })),
+                ),
+                cx,
+            ))
         });
         v_flex()
             .gap_4()
@@ -1930,6 +1976,7 @@ impl SetupView {
                         cx,
                     )),
             )
+            .children(access)
             .children(install)
             .into_any_element()
     }
@@ -2681,6 +2728,7 @@ impl Render for SetupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let added = self.dashboard.read(cx).added_server().is_some();
         let shows_dashboard = self.onboarding.is_none()
+            && self.server.read(cx).needs_password.is_none()
             && !(self.server.read(cx).loading && !added)
             && self.instance_inputs.is_none()
             && self.app_settings.is_none()
@@ -2690,9 +2738,13 @@ impl Render for SetupView {
                 .update(cx, |dashboard, cx| dashboard.hide_web(cx));
         }
         let connecting = self.server.read(cx).loading && !added;
-        let controls = (self.onboarding.is_none() && !connecting).then(|| self.controls(cx));
+        let asking_password = self.server.read(cx).needs_password.is_some();
+        let controls = (self.onboarding.is_none() && !connecting && !asking_password)
+            .then(|| self.controls(cx));
         let update_bar = controls.as_ref().and_then(|_| self.app_update_bar(cx));
-        let body = if let Some(step) = self.onboarding {
+        let body = if asking_password {
+            self.password_view(cx)
+        } else if let Some(step) = self.onboarding {
             self.onboarding_view(step, cx)
         } else if connecting {
             self.connecting_view(cx)

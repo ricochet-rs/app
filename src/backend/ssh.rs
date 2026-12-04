@@ -1,4 +1,3 @@
-use super::local::LocalBackend;
 use super::{Backend, DirEntry, sort_entries};
 use crate::command::CommandResult;
 use crate::error::{AppError, Result};
@@ -80,10 +79,25 @@ pub fn explain_ssh_error(host: &str, stderr: &str) -> String {
     }
 }
 
+/// How commands on the server get root, which the packaged ricochet needs for its unit, config and data.
+#[derive(Clone, Default)]
+enum Elevation {
+    /// Not yet known, while connecting.
+    #[default]
+    None,
+    /// You log in as root.
+    Root,
+    /// `sudo` needs no password.
+    Passwordless,
+    /// `sudo` reads this password from stdin.
+    Password(String),
+}
+
 /// A computer reached through the system `ssh`, so your SSH config, agent and keys apply.
 pub struct SshShell {
     host: String,
     control_dir: PathBuf,
+    elevation: Mutex<Elevation>,
 }
 
 impl SshShell {
@@ -100,6 +114,7 @@ impl SshShell {
         Ok(Self {
             host: host.to_owned(),
             control_dir,
+            elevation: Mutex::new(Elevation::None),
         })
     }
 
@@ -124,8 +139,33 @@ impl SshShell {
         options
     }
 
-    /// Runs `script` in the remote shell, feeding it `input`.
+    /// Runs `script` as root in the remote shell, feeding it `input`.
     fn script(&self, script: &str, input: Option<&[u8]>) -> io::Result<CommandResult> {
+        let elevation = self
+            .elevation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match elevation {
+            Elevation::None | Elevation::Root => self.unelevated(script, input),
+            Elevation::Passwordless => {
+                self.unelevated(&format!("sudo -n sh -c {}", sh_quote(script)), input)
+            }
+            Elevation::Password(password) => {
+                // `-k` makes sudo always read the password, which it does one byte at a time,
+                // so the rest of stdin still reaches the script.
+                let mut stdin = format!("{password}\n").into_bytes();
+                stdin.extend_from_slice(input.unwrap_or_default());
+                self.unelevated(
+                    &format!("sudo -k -S -p '' sh -c {}", sh_quote(script)),
+                    Some(&stdin),
+                )
+            }
+        }
+    }
+
+    /// Runs `script` as the user you log in as, feeding it `input`.
+    fn unelevated(&self, script: &str, input: Option<&[u8]>) -> io::Result<CommandResult> {
         let mut child = crate::command::new("ssh")
             .args(self.options())
             .arg(&self.host)
@@ -166,10 +206,7 @@ impl Shell for SshShell {
             .chain(arguments.iter().copied())
             .map(sh_quote)
             .collect();
-        self.sh(&format!(
-            "export XDG_RUNTIME_DIR=\"${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}\"; exec {}",
-            words.join(" ")
-        ))
+        self.sh(&format!("exec {}", words.join(" ")))
     }
 
     fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -211,20 +248,60 @@ impl Shell for SshShell {
     }
 }
 
-/// A Linux computer reached over SSH.
+/// The ricochet package a Linux server installs: a `.deb` for `apt`, an `.rpm` for `dnf`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Package {
+    Deb { arch: String },
+    Rpm { arch: String },
+}
+
+impl Package {
+    /// The file name ricochet publishes for `release`, as the installation guide names it.
+    pub fn file_name(&self, release: &Release) -> String {
+        let version = &release.version;
+        match self {
+            Self::Deb { arch } => format!("ricochet-server_{version}-1_{arch}.deb"),
+            Self::Rpm { arch } => format!("ricochet-server-{version}-1.el10.{arch}.rpm"),
+        }
+    }
+
+    /// The command that installs the downloaded `file`, which also handles upgrades and downgrades.
+    fn install_command(&self, file: &str) -> String {
+        match self {
+            Self::Deb { .. } => format!(
+                "DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades {file}"
+            ),
+            Self::Rpm { .. } => format!("dnf install -y {file}"),
+        }
+    }
+
+    fn remove_command(&self) -> &'static str {
+        match self {
+            Self::Deb { .. } => "DEBIAN_FRONTEND=noninteractive apt-get purge -y ricochet-server",
+            Self::Rpm { .. } => "dnf remove -y ricochet-server",
+        }
+    }
+}
+
+/// Where a downloaded package waits until you confirm the install.
+const DOWNLOADS: &str = "/var/cache/ricochet-app";
+
+/// A Linux computer reached over SSH, where ricochet runs from its `.deb` or `.rpm` package.
 pub struct SshBackend {
     host: String,
     paths: Arc<Paths>,
     shell: Arc<SshShell>,
     service: Box<dyn Service>,
+    package: Package,
     tunnel: Mutex<Option<(u16, Child)>>,
     /// The proxy variables for downloads on that computer, from its Network proxy pane.
     proxy: Mutex<Vec<(String, String)>>,
 }
 
 impl SshBackend {
-    /// Connects to `host` and checks it can run ricochet, which needs Linux with systemd and curl.
-    pub fn connect(host: &str) -> Result<Self> {
+    /// Connects to `host` and checks it can run the ricochet package, which needs `apt` or `dnf`, systemd, curl and root.
+    /// `password` is the sudo password, which a host whose `sudo` asks for one needs.
+    pub fn connect(host: &str, password: Option<String>) -> Result<Self> {
         let shell = Arc::new(SshShell::new(host)?);
         let connection_error =
             |error: io::Error| AppError::Connection(explain_ssh_error(host, &error.to_string()));
@@ -235,23 +312,78 @@ impl SshBackend {
                 "{host} isn't running Linux. Ricochet can only manage Linux computers over SSH."
             )));
         }
+        let machine = words.next().unwrap_or_default().to_owned();
         let needs = shell.sh("command -v curl >/dev/null && command -v systemctl >/dev/null")?;
         if !needs.success {
             return Err(AppError::Service(format!(
                 "{host} needs curl and systemd to run ricochet."
             )));
         }
-        let home = shell.sh("printf %s \"$HOME\"")?.stdout;
-        let paths = Arc::new(Paths::linux(PathBuf::from(home.trim())));
-        let service = service::systemd_unit(paths.clone(), shell.clone());
+        let package = if shell.sh("command -v apt-get >/dev/null")?.success {
+            let arch = shell.run("dpkg", &["--print-architecture"])?.stdout;
+            Package::Deb {
+                arch: arch.trim().to_owned(),
+            }
+        } else if shell.sh("command -v dnf >/dev/null")?.success {
+            Package::Rpm { arch: machine }
+        } else {
+            return Err(AppError::Connection(format!(
+                "{host} has neither apt nor dnf. ricochet's packages are for Debian, Ubuntu, RHEL and AlmaLinux."
+            )));
+        };
+        *shell.elevation.lock().unwrap_or_else(|e| e.into_inner()) =
+            Self::elevation(&shell, host, password)?;
+        let paths = Arc::new(Paths::packaged());
+        let service = service::packaged_unit(shell.clone());
         Ok(Self {
             host: host.to_owned(),
             paths,
             shell,
             service,
+            package,
             tunnel: Mutex::new(None),
             proxy: Mutex::new(Vec::new()),
         })
+    }
+
+    /// How this login gets root: as root itself, through passwordless sudo, or through sudo with `password`.
+    fn elevation(shell: &SshShell, host: &str, password: Option<String>) -> Result<Elevation> {
+        if shell.sh("[ \"$(id -u)\" = 0 ]")?.success {
+            return Ok(Elevation::Root);
+        }
+        if shell.sh("sudo -n true")?.success {
+            return Ok(Elevation::Passwordless);
+        }
+        let Some(password) = password.filter(|password| !password.is_empty()) else {
+            return Err(AppError::SudoPassword {
+                host: host.to_owned(),
+                wrong: false,
+            });
+        };
+        let check = shell.unelevated(
+            "sudo -k -S -p '' true",
+            Some(format!("{password}\n").as_bytes()),
+        )?;
+        if check.success {
+            Ok(Elevation::Password(password))
+        } else {
+            Err(AppError::SudoPassword {
+                host: host.to_owned(),
+                wrong: true,
+            })
+        }
+    }
+
+    fn download_path(&self, release: &Release) -> String {
+        format!("{DOWNLOADS}/{}", self.package.file_name(release))
+    }
+
+    /// Whether the package for `release` waits in the downloads folder.
+    fn downloaded(&self, release: &Release) -> bool {
+        let path = sh_quote(&self.download_path(release));
+        self.shell
+            .sh(&format!("[ -s {path} ]"))
+            .is_ok_and(|result| result.success)
     }
 
     /// Keeps `ssh -L port:localhost:port` open so the dashboard answers on this computer.
@@ -374,20 +506,14 @@ impl Backend for SshBackend {
         self.shell.sh(&script).is_ok_and(|result| result.success)
     }
 
-    fn install_release(&self, release: &Release) -> Result<()> {
-        let machine = self.shell.run("uname", &["-m"])?.stdout;
-        let target =
-            Release::target_for("linux", machine.trim()).ok_or(AppError::UnsupportedPlatform)?;
-        let binary = sh_quote(&self.paths.binary.to_string_lossy());
-        let folder = sh_quote(
-            &self
-                .paths
-                .binary
-                .parent()
-                .unwrap_or(Path::new("/"))
-                .to_string_lossy(),
-        );
-        let url = sh_quote(&release.archive_url(target));
+    fn package_name(&self, release: &Release) -> Option<String> {
+        Some(self.package.file_name(release))
+    }
+
+    fn download_release(&self, release: &Release) -> Result<()> {
+        let file = self.package.file_name(release);
+        let url = sh_quote(&release.package_url(&file));
+        let path = sh_quote(&self.download_path(release));
         // The proxy can hold a password, so it reaches curl through stdin rather than a command line `ps` shows.
         let proxy: String = self
             .proxy
@@ -397,45 +523,60 @@ impl Backend for SshBackend {
             .map(|(name, value)| format!("{name}={}\n", sh_quote(value)))
             .collect();
         let script = format!(
-            "set -e; set -a; . /dev/stdin; set +a; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; curl -fsSL {url} -o \"$tmp/r.tar.gz\"; tar -xzf \"$tmp/r.tar.gz\" -C \"$tmp\" ricochet-server; mkdir -p {folder}; mv -f \"$tmp/ricochet-server\" {binary}.new; chmod 755 {binary}.new; mv -f {binary}.new {binary}"
+            "set -e; set -a; . /dev/stdin; set +a; mkdir -p {DOWNLOADS}; rm -f {DOWNLOADS}/ricochet-server*; curl -fsSL {url} -o {path}.part; mv -f {path}.part {path}"
         );
         let result = self.shell.script(&script, Some(proxy.as_bytes()))?;
         if result.success {
             Ok(())
         } else {
             Err(AppError::UserCommand(format!(
-                "{} couldn't download ricochet-server {}. {}",
+                "{} couldn't download {file}. {}",
                 self.host,
-                release.version,
                 result.output()
             )))
         }
     }
 
-    fn prepare(&self) -> Result<()> {
-        let home = &self.paths.home;
-        self.shell.create_dir_all(home)?;
-        self.shell.run("chmod", &["700", &home.to_string_lossy()])?;
-        if let Some(bundled) = LocalBackend::bundled("renv.tar.gz") {
-            let contents = std::fs::read(bundled)?;
-            let remote = self.paths.renv.to_string_lossy().into_owned();
-            let size = self
-                .shell
-                .sh(&format!(
-                    "wc -c < {} 2>/dev/null || true",
-                    sh_quote(&remote)
-                ))?
-                .stdout;
-            if size.trim() != contents.len().to_string() {
-                self.shell.write(&self.paths.renv, &contents, false)?;
-            }
+    /// Installs the package `download_release` fetched, fetching it first when it is missing.
+    fn install_release(&self, release: &Release) -> Result<()> {
+        if !self.downloaded(release) {
+            self.download_release(release)?;
         }
+        let path = sh_quote(&self.download_path(release));
+        let script = format!(
+            "set -e; {}; rm -f {path}",
+            self.package.install_command(&path)
+        );
+        let result = self.shell.sh(&script)?;
+        if result.success {
+            Ok(())
+        } else {
+            Err(AppError::UserCommand(format!(
+                "{} couldn't install {}. {}",
+                self.host,
+                self.package.file_name(release),
+                result.output()
+            )))
+        }
+    }
+
+    /// The package creates ricochet's folders and ships renv, so this only makes sure its home exists.
+    fn prepare(&self) -> Result<()> {
+        self.shell.create_dir_all(&self.paths.home)?;
         Ok(())
     }
 
-    /// Deletes ricochet's folder and binary, because a Linux server has no Trash to move them to.
+    /// Removes the package and deletes ricochet's folders and log, because a Linux server has no Trash to move them to.
     fn uninstall(&self) -> Result<()> {
-        self.remove_data(&[self.paths.home.clone(), self.paths.binary.clone()])
+        let result = self.shell.sh(self.package.remove_command())?;
+        if !result.success {
+            return Err(AppError::UserCommand(result.output()));
+        }
+        self.remove_data(&[
+            PathBuf::from("/var/lib/ricochet"),
+            self.paths.stderr.clone(),
+            PathBuf::from(DOWNLOADS),
+        ])
     }
 
     fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>> {
@@ -455,7 +596,7 @@ impl Backend for SshBackend {
 
     /// The proxy that `HTTPS_PROXY` names in a login shell there, as `/etc/environment` or a profile sets it.
     fn system_proxy(&self) -> Option<crate::config::Proxy> {
-        let printed = self.shell.run("sh", &["-lc", "env"]).ok()?.stdout;
+        let printed = self.shell.unelevated("sh -lc env", None).ok()?.stdout;
         crate::config::Proxy::from_environment(
             printed.lines().filter_map(|line| line.split_once('=')),
         )
@@ -491,15 +632,6 @@ impl Backend for SshBackend {
         let _ = open::that(format!("http://localhost:{port}"));
         Ok(())
     }
-
-    fn keep_running_after_logout(&self) -> Result<()> {
-        let result = self.shell.sh("loginctl enable-linger \"$(id -un)\"")?;
-        if result.success {
-            Ok(())
-        } else {
-            Err(AppError::Service(result.output()))
-        }
-    }
 }
 
 #[cfg(test)]
@@ -514,7 +646,7 @@ mod tests {
 
     #[test]
     fn an_unreachable_host_fails_with_a_clear_message() {
-        let error = SshBackend::connect("ricochet-test.invalid")
+        let error = SshBackend::connect("ricochet-test.invalid", None)
             .err()
             .expect("should not connect");
         assert!(
@@ -562,5 +694,26 @@ mod tests {
     fn regex_escape_keeps_hosts_literal() {
         assert_eq!(regex_escape("me@10.0.0.5"), r"me@10\.0\.0\.5");
         assert_eq!(regex_escape("[fe80::1]"), r"\[fe80::1\]");
+    }
+
+    #[test]
+    fn package_names_follow_the_installation_guide() {
+        let release = Release {
+            version: "0.26.1".into(),
+        };
+        let deb = Package::Deb {
+            arch: "amd64".into(),
+        };
+        let rpm = Package::Rpm {
+            arch: "aarch64".into(),
+        };
+        assert_eq!(
+            deb.file_name(&release),
+            "ricochet-server_0.26.1-1_amd64.deb"
+        );
+        assert_eq!(
+            rpm.file_name(&release),
+            "ricochet-server-0.26.1-1.el10.aarch64.rpm"
+        );
     }
 }
