@@ -161,4 +161,5 @@ Exclude copied upstream files in both `prek.toml` and `_typos.toml`, because typ
 
 Keep the `rust-toolchain` manager disabled in `renovate.json`, because the toolchain follows ricochet's pin by hand.
 Hold `gtk` at the version wry's `webkit2gtk` links against, through `allowedVersions` in `renovate.json`, because only one `gtk-sys` may link `gtk-3`.
+Hold `wry` at the version `gpui-webview` depends on, through `allowedVersions` in `renovate.json`, because the app hands `gpui_webview::WebView::build` a `wry::WebViewBuilder`, which a second `wry` version can't match.
 Leave automerge off for the GPUI crates, because no test renders the UI.
