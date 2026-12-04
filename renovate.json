@@ -9,6 +9,12 @@
       "allowedVersions": "<0.19"
     },
     {
+      "description": "The app hands gpui-webview a wry::WebViewBuilder, so wry stays on the version gpui-webview 0.12 depends on.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["wry"],
+      "allowedVersions": "<0.58"
+    },
+    {
       "description": "No test renders the UI, so a person reviews every GPUI release before it merges.",
       "groupName": "gpui",
       "matchManagers": ["cargo"],
