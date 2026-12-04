@@ -1,4 +1,4 @@
-//! A computer ricochet can run on: this one, or another reached over SSH.
+//! A computer ricochet can run on: this one, or a Linux server reached over SSH.
 
 mod local;
 mod ssh;
@@ -81,6 +81,14 @@ pub trait Backend: Send + Sync {
     /// Whether ricochet could bind `port` on that computer.
     fn is_port_free(&self, port: u16) -> bool;
     fn install_release(&self, release: &Release) -> Result<()>;
+    /// The package file `download_release` fetches for `release`, or `None` where the install downloads it itself.
+    fn package_name(&self, _release: &Release) -> Option<String> {
+        None
+    }
+    /// Fetches `release` onto that computer without installing it, so you can confirm the install first.
+    fn download_release(&self, _release: &Release) -> Result<()> {
+        Ok(())
+    }
     /// Creates ricochet's folder and puts the files this app ships in it.
     fn prepare(&self) -> Result<()>;
     /// Removes ricochet, its data and its encryption keys: to the Trash where there is one, for good on a Linux server.
@@ -118,10 +126,6 @@ pub trait Backend: Send + Sync {
     fn open_dashboard(&self, port: u16) -> Result<()>;
     /// Makes ricochet answer on `localhost:port` of this computer, so the app can call its API.
     fn reach_dashboard(&self, _port: u16) -> Result<()> {
-        Ok(())
-    }
-    /// Keeps ricochet running after you log out of that computer.
-    fn keep_running_after_logout(&self) -> Result<()> {
         Ok(())
     }
 

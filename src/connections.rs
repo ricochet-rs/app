@@ -25,13 +25,23 @@ impl Connection {
         matches!(self, Self::Ssh { .. })
     }
 
-    /// Opens the connection, which for SSH logs in and checks the computer can run ricochet.
-    pub fn connect(&self) -> Result<Arc<dyn Backend>> {
+    /// Opens the connection, which for SSH logs in, checks the computer can run ricochet and gets root with `password`.
+    pub fn connect(&self, password: Option<String>) -> Result<Arc<dyn Backend>> {
         Ok(match self {
             Self::Local => Arc::new(LocalBackend::new()),
-            Self::Ssh { host } => Arc::new(SshBackend::connect(host)?),
+            Self::Ssh { host } => Arc::new(SshBackend::connect(host, password)?),
         })
     }
+}
+
+/// How this app reaches ricochet on an SSH host, which you choose after installing it there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Access {
+    /// Through the reverse proxy you set up, at its public address.
+    Address { url: String },
+    /// Through an SSH tunnel this app opens to the host's `localhost`.
+    Tunnel,
 }
 
 /// What this app remembers between launches.
@@ -43,6 +53,9 @@ pub struct Store {
     /// The computer you were managing when you last quit.
     #[serde(default)]
     pub active: Option<Connection>,
+    /// How this app reaches ricochet on each SSH host, by host.
+    #[serde(default)]
+    pub access: std::collections::BTreeMap<String, Access>,
 }
 
 impl Store {
@@ -80,6 +93,7 @@ impl Store {
     /// Forgets an SSH host you added, and stops making it the active one.
     pub fn forget(&mut self, host: &str) {
         self.saved.retain(|saved| saved != host);
+        self.access.remove(host);
         if self.active
             == Some(Connection::Ssh {
                 host: host.to_owned(),
@@ -164,7 +178,7 @@ mod tests {
     fn choices_start_with_this_computer_and_dedupe_hosts() {
         let store = Store {
             saved: vec!["devbox".into()],
-            active: None,
+            ..Store::default()
         };
         let choices = store.choices(&["devbox".into(), "box2".into()]);
         assert_eq!(
@@ -187,6 +201,12 @@ mod tests {
         store.remember(&Connection::Ssh {
             host: "devbox".into(),
         });
+        store.access.insert(
+            "devbox".into(),
+            Access::Address {
+                url: "https://ricochet.example.com".into(),
+            },
+        );
         let text = serde_json::to_string(&store).unwrap();
         assert_eq!(serde_json::from_str::<Store>(&text).unwrap(), store);
         assert_eq!(store.saved, ["devbox"]);

@@ -20,6 +20,8 @@ pub enum AppError {
     Service(String),
     #[error("{0}")]
     Connection(String),
+    #[error("{}", sudo_password(host, *wrong))]
+    SudoPassword { host: String, wrong: bool },
     #[error("{}", did_not_start(.0))]
     DidNotStart(String),
     #[error("{0}")]
@@ -35,6 +37,16 @@ fn did_not_start(log: &str) -> String {
         "ricochet didn't respond within a minute. Check Server > Logging > Live for details.".into()
     } else {
         format!("Ricochet stopped before it was ready:\n{log}")
+    }
+}
+
+fn sudo_password(host: &str, wrong: bool) -> String {
+    if wrong {
+        format!("sudo on {host} didn't accept that password. Try again.")
+    } else {
+        format!(
+            "ricochet runs as a system service on {host}, so the app needs your sudo password there."
+        )
     }
 }
 

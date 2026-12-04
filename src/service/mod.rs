@@ -36,12 +36,18 @@ pub fn server(paths: std::sync::Arc<crate::paths::Paths>) -> Box<dyn Service> {
     systemd_unit(paths, std::sync::Arc::new(crate::shell::LocalShell))
 }
 
-/// The systemd user unit on a Linux computer reached through `shell`.
-pub fn systemd_unit(
+/// The systemd user unit on this Linux computer.
+#[cfg(target_os = "linux")]
+fn systemd_unit(
     paths: std::sync::Arc<crate::paths::Paths>,
     shell: std::sync::Arc<dyn crate::shell::Shell>,
 ) -> Box<dyn Service> {
     Box::new(systemd::UserUnit::new(paths, shell))
+}
+
+/// The system unit the ricochet package installs on a Linux server reached through a root `shell`.
+pub fn packaged_unit(shell: std::sync::Arc<dyn crate::shell::Shell>) -> Box<dyn Service> {
+    Box::new(systemd::PackagedUnit::new(shell))
 }
 
 #[cfg(windows)]

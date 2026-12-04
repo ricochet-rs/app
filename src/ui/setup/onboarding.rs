@@ -31,7 +31,7 @@ const VISIBLE_MACHINES: usize = 5;
 fn stage_of(activity: &str) -> usize {
     match activity.split_whitespace().next() {
         Some("Checking") | Some("Stopping") => 0,
-        Some("Downloading") => 1,
+        Some("Downloading" | "Installing") => 1,
         Some("Writing") => 2,
         _ => 3,
     }
@@ -171,6 +171,83 @@ impl SetupView {
                 div()
                     .text_color(cx.theme().muted_foreground)
                     .child(format!("Connecting to {name}…")),
+            )
+            .into_any_element()
+    }
+
+    /// Asks for the sudo password of the SSH host being connected to, which the app keeps only while it runs.
+    pub(super) fn password_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let server = self.server.read(cx);
+        let Some(connection) = server.needs_password.clone() else {
+            return div().into_any_element();
+        };
+        let busy = server.activity.is_some();
+        let failure = server.failure.clone();
+        let host = connection.name();
+        let alert = failure.map(|failure| {
+            let server = self.server.clone();
+            error_alert(
+                &failure.title,
+                &failure.message,
+                move |_, _, cx| server.update(cx, |server, cx| server.dismiss_failure(cx)),
+                cx,
+            )
+        });
+        let connect = Button::new("sudo-connect")
+            .label("Connect")
+            .icon(ph("arrow-right"))
+            .primary()
+            .loading(busy)
+            .disabled(busy)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let password = this.password_input.read(cx).value().to_string();
+                this.password_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                let target = connection.clone();
+                this.server
+                    .update(cx, |server, cx| server.switch(target, Some(password), cx));
+            }));
+        let cancel = Button::new("sudo-cancel")
+            .label("Cancel")
+            .ghost()
+            .disabled(busy)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.server
+                    .update(cx, |server, cx| server.cancel_password(cx));
+            }));
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(
+                v_flex()
+                    .w(px(440.0))
+                    .max_w_full()
+                    .gap_5()
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(prose(format!("Sign in to sudo on {host}"))),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(prose(
+                                        "ricochet's package installs a system service, so managing it needs root. The app keeps your password in memory only until it quits.",
+                                    )),
+                            ),
+                    )
+                    .children(alert)
+                    .child(gpui_component::input::Input::new(&self.password_input))
+                    .child(h_flex().gap_2().justify_end().child(cancel).child(connect)),
             )
             .into_any_element()
     }
@@ -347,8 +424,9 @@ impl SetupView {
                 this.problem = None;
                 this.host_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
-                this.server
-                    .update(cx, |server, cx| server.switch(Connection::Ssh { host }, cx));
+                this.server.update(cx, |server, cx| {
+                    server.switch(Connection::Ssh { host }, None, cx)
+                });
             }));
         (
             "Install location".into(),
@@ -417,6 +495,7 @@ impl SetupView {
         let server = self.server.read(cx);
         let remote = server.connection.is_remote();
         let machine = server.connection.name();
+        let installed = server.installed.is_some();
         let (auth_icon, signin) = if auth.managed {
             ("shield-check", "Managed".to_owned())
         } else {
@@ -427,15 +506,25 @@ impl SetupView {
         } else {
             "Community Edition"
         };
-        let rows = [
-            (
-                if remote { "hard-drives" } else { "desktop" },
-                "Machine",
-                machine.clone(),
-            ),
-            (auth_icon, "Authentication", signin),
-            ("file-text", "License", license.to_owned()),
-        ];
+        let mut rows = vec![(
+            if remote { "hard-drives" } else { "desktop" },
+            "Machine",
+            machine.clone(),
+        )];
+        if remote && !installed {
+            let release = server.downloaded.as_ref().or(server.latest());
+            let package = release
+                .and_then(|release| server.backend().package_name(release))
+                .unwrap_or_else(|| "The latest ricochet package".to_owned());
+            rows.push(("package", "Package", package));
+            rows.push((
+                "hard-drives",
+                "Installs to",
+                "/usr/bin/ricochet and /var/lib/ricochet".to_owned(),
+            ));
+        }
+        rows.push((auth_icon, "Authentication", signin));
+        rows.push(("file-text", "License", license.to_owned()));
         let summary = v_flex()
             .border_1()
             .border_color(cx.theme().border)
@@ -470,51 +559,62 @@ impl SetupView {
                             )
                     }),
             );
-        let keep_running = remote.then(|| {
+        let staged = remote && !installed;
+        let note = staged.then(|| {
+            let text = match (&server.activity, &server.downloaded) {
+                (Some(activity), _) => format!("{activity}…"),
+                (None, Some(_)) => format!(
+                    "The package is downloaded to {machine}. Installing it runs your package manager with sudo, then starts the `ricochet-server` system service, which runs as root."
+                ),
+                (None, None) => format!(
+                    "Nothing changes on {machine} until you confirm. First the package is downloaded, then you confirm again to install it."
+                ),
+            };
             h_flex()
-                .gap_4()
+                .gap_3()
                 .px_4()
                 .py_3()
                 .items_center()
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(Palette::card(cx))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child("Keep running after you log out"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(prose(format!(
-                                    "Otherwise ricochet stops when you log out of {machine}."
-                                ))),
-                        ),
-                )
-                .child(
-                    gpui_component::switch::Switch::new("keep-running")
-                        .checked(self.keep_running)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.keep_running = *checked;
-                            cx.notify();
-                        })),
-                )
+                .child(if server.activity.is_some() {
+                    Spinner::new().into_any_element()
+                } else {
+                    ph("info")
+                        .size_4()
+                        .text_color(cx.theme().muted_foreground)
+                        .into_any_element()
+                })
+                .child(div().flex_1().min_w_0().text_sm().child(prose(text)))
         });
+        let alert = staged
+            .then(|| server.failure.clone())
+            .flatten()
+            .map(|failure| {
+                let server = self.server.clone();
+                error_alert(
+                    &failure.title,
+                    &failure.message,
+                    move |_, _, cx| server.update(cx, |server, cx| server.dismiss_failure(cx)),
+                    cx,
+                )
+            });
+        let subtitle = if !staged {
+            "We'll download ricochet and get it running in the background.".to_owned()
+        } else if server.downloaded.is_some() {
+            format!("Confirm to install ricochet on {machine}.")
+        } else {
+            format!("Check where ricochet goes before anything is downloaded to {machine}.")
+        };
         (
             "Ready to install".into(),
-            "We'll download ricochet and get it running in the background.".into(),
+            subtitle,
             v_flex()
                 .gap_3()
                 .child(summary)
-                .children(keep_running)
+                .children(note)
+                .children(alert)
                 .into_any_element(),
         )
     }
@@ -524,9 +624,15 @@ impl SetupView {
         let activity = server.activity.clone();
         let failure = server.failure.clone();
         let current = activity.as_deref().map(stage_of);
+        let remote = server.connection.is_remote();
         let list = v_flex()
             .gap_3()
             .children(INSTALL_STAGES.iter().enumerate().map(|(i, label)| {
+                let label = if remote && i == 1 {
+                    "Installing the package"
+                } else {
+                    label
+                };
                 let (marker, muted) = match (current, &failure) {
                     (Some(c), _) if i < c => (
                         ph("check-circle")
@@ -563,7 +669,7 @@ impl SetupView {
                             } else {
                                 cx.theme().foreground
                             })
-                            .child(prose(*label)),
+                            .child(prose(label)),
                     )
             }));
         let alert = failure.map(|failure| {
@@ -702,7 +808,7 @@ impl SetupView {
                                 if this.server.read(cx).activity.is_none() {
                                     let target = chosen.clone();
                                     this.server
-                                        .update(cx, |server, cx| server.switch(target, cx));
+                                        .update(cx, |server, cx| server.switch(target, None, cx));
                                 }
                             }))
                             .into_any_element(),
@@ -746,24 +852,44 @@ impl SetupView {
                     .into_any_element(),
                 ),
             ),
-            Step::Review => (
-                Some(back(Step::License, cx).into_any_element()),
-                Some(
+            Step::Review => {
+                let server = self.server.read(cx);
+                let installed = server.installed.is_some();
+                let needs_download =
+                    server.connection.is_remote() && !installed && server.downloaded.is_none();
+                let install_label = if installed {
+                    "Save and start".to_owned()
+                } else if server.connection.is_remote() {
+                    format!("Install on {}", server.connection.name())
+                } else {
+                    "Install and start".to_owned()
+                };
+                let action = if needs_download {
+                    Button::new("wizard-download")
+                        .label("Download package")
+                        .icon(ph("download-simple"))
+                        .primary()
+                        .loading(busy)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.server.update(cx, |server, cx| server.download(cx));
+                        }))
+                } else {
                     Button::new("wizard-install")
-                        .label(if self.server.read(cx).installed.is_some() {
-                            "Save and start"
-                        } else {
-                            "Install and start"
-                        })
+                        .label(install_label)
                         .icon(ph("rocket-launch"))
                         .primary()
+                        .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.onboarding = Some(Step::Installing);
                             this.submit(cx);
                         }))
-                        .into_any_element(),
-                ),
-            ),
+                };
+                (
+                    Some(back(Step::License, cx).into_any_element()),
+                    Some(action.into_any_element()),
+                )
+            }
             Step::Installing => (
                 (!busy).then(|| back(Step::Review, cx).into_any_element()),
                 (!busy).then(|| {
