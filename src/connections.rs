@@ -25,23 +25,13 @@ impl Connection {
         matches!(self, Self::Ssh { .. })
     }
 
-    /// Opens the connection, which for SSH logs in, checks the computer can run ricochet and gets root with `password`.
-    pub fn connect(&self, password: Option<String>) -> Result<Arc<dyn Backend>> {
+    /// Opens the connection, which for SSH logs in and checks the computer can run ricochet.
+    pub fn connect(&self) -> Result<Arc<dyn Backend>> {
         Ok(match self {
             Self::Local => Arc::new(LocalBackend::new()),
-            Self::Ssh { host } => Arc::new(SshBackend::connect(host, password)?),
+            Self::Ssh { host } => Arc::new(SshBackend::connect(host)?),
         })
     }
-}
-
-/// How this app reaches ricochet on an SSH host, which you choose after installing it there.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum Access {
-    /// Through the reverse proxy you set up, at its public address.
-    Address { url: String },
-    /// Through an SSH tunnel this app opens to the host's `localhost`.
-    Tunnel,
 }
 
 /// What this app remembers between launches.
@@ -53,9 +43,9 @@ pub struct Store {
     /// The computer you were managing when you last quit.
     #[serde(default)]
     pub active: Option<Connection>,
-    /// How this app reaches ricochet on each SSH host, by host.
+    /// The port ricochet answers on at each SSH host, for a host whose config this computer has no copy of yet.
     #[serde(default)]
-    pub access: std::collections::BTreeMap<String, Access>,
+    pub ports: std::collections::BTreeMap<String, u16>,
 }
 
 impl Store {
@@ -80,20 +70,24 @@ impl Store {
         }
     }
 
-    /// Remembers `connection` as the active one, and its host if it is new.
-    pub fn remember(&mut self, connection: &Connection) {
+    /// Remembers the host of `connection` if it is new, and reconnects to it at launch only while ricochet is `set_up` there.
+    pub fn remember(&mut self, connection: &Connection, set_up: bool) {
         if let Connection::Ssh { host } = connection
             && !self.saved.contains(host)
         {
             self.saved.push(host.clone());
         }
-        self.active = Some(connection.clone());
+        if set_up {
+            self.active = Some(connection.clone());
+        } else if self.active.as_ref() == Some(connection) {
+            self.active = Some(Connection::Local);
+        }
     }
 
     /// Forgets an SSH host you added, and stops making it the active one.
     pub fn forget(&mut self, host: &str) {
         self.saved.retain(|saved| saved != host);
-        self.access.remove(host);
+        self.ports.remove(host);
         if self.active
             == Some(Connection::Ssh {
                 host: host.to_owned(),
@@ -198,15 +192,13 @@ mod tests {
     #[test]
     fn the_store_round_trips_through_json() {
         let mut store = Store::default();
-        store.remember(&Connection::Ssh {
-            host: "devbox".into(),
-        });
-        store.access.insert(
-            "devbox".into(),
-            Access::Address {
-                url: "https://ricochet.example.com".into(),
+        store.remember(
+            &Connection::Ssh {
+                host: "devbox".into(),
             },
+            true,
         );
+        store.ports.insert("devbox".into(), 6188);
         let text = serde_json::to_string(&store).unwrap();
         assert_eq!(serde_json::from_str::<Store>(&text).unwrap(), store);
         assert_eq!(store.saved, ["devbox"]);

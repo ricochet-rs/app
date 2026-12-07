@@ -6,6 +6,10 @@ use std::path::Path;
 
 pub trait Shell: Send + Sync {
     fn run(&self, program: &str, arguments: &[&str]) -> io::Result<CommandResult>;
+    /// Runs a read-only check that needs no root, so it works before you've entered a sudo password.
+    fn run_unprivileged(&self, program: &str, arguments: &[&str]) -> io::Result<CommandResult> {
+        self.run(program, arguments)
+    }
     /// The file's text, or `None` when it does not exist.
     fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>>;
     /// Writes `contents` to `path`, creating its folder, readable only by this user when `private`.

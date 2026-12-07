@@ -202,6 +202,18 @@ fn render_drop_in(environment: &[(String, String)]) -> String {
 impl Service for PackagedUnit {
     fn write_job(&self, environment: &[(String, String)]) -> Result<bool> {
         let file = Self::drop_in();
+        // Without a proxy there is nothing to write, and a missing drop-in folder means nothing to remove, which needs no root to see.
+        let folder = file
+            .parent()
+            .map(|folder| folder.to_string_lossy().into_owned());
+        let no_drop_in = folder.is_some_and(|folder| {
+            self.shell
+                .run_unprivileged("test", &["-e", &folder])
+                .is_ok_and(|result| !result.success)
+        });
+        if environment.is_empty() && no_drop_in {
+            return Ok(false);
+        }
         let existing = self.shell.read_text(&file)?;
         if environment.is_empty() {
             if existing.is_none() {
@@ -222,7 +234,7 @@ impl Service for PackagedUnit {
 
     fn is_loaded(&self) -> bool {
         self.shell
-            .run(
+            .run_unprivileged(
                 "systemctl",
                 &["show", "--property=ActiveState", "--value", PACKAGED_UNIT],
             )

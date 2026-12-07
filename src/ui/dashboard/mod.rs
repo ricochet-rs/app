@@ -4,7 +4,7 @@ use super::components::{card, error_alert, heading, prose, rule};
 use super::icons::ph;
 
 mod web;
-use crate::connections::{Access, Connection};
+use crate::connections::Connection;
 use crate::controller::{DEFAULT_PORT, ServerController, ServerStatus};
 use crate::servers::{Instance, Placement, Server, Servers, normalize_url};
 use gpui::prelude::*;
@@ -16,13 +16,20 @@ use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 #[cfg(target_os = "linux")]
 pub use web::linux as linux_webview;
 
-const REVERSE_PROXY_DOCS: &str =
-    "https://docs.ricochet.rs/latest/admin/installation/4-reverse-proxy/";
-
 /// Asks the window to show where ricochet can be installed, instead of connecting by address.
 pub struct InstallInstead;
 
 impl gpui::EventEmitter<InstallInstead> for DashboardView {}
+
+/// Tells the window that a server was added by address and now shows.
+pub struct ServerAdded;
+
+impl gpui::EventEmitter<ServerAdded> for DashboardView {}
+
+/// Asks the window to show the server settings, because the SSH host shown needs its URL set there.
+pub struct OpenServerSettings;
+
+impl gpui::EventEmitter<OpenServerSettings> for DashboardView {}
 
 /// An edit to an instance on the All instances page.
 pub enum InstanceChange {
@@ -40,8 +47,8 @@ enum Content {
     NoServer,
     /// The managed server is installed but not running.
     NotRunning,
-    /// ricochet runs on an SSH host, and you haven't chosen how this app reaches it.
-    ChooseAccess,
+    /// ricochet runs on an SSH host whose settings have neither a URL nor the SSH tunnel, so the window shows them.
+    NoUrl,
     Loading,
     Failed(String),
     /// The server's web UI, at this address.
@@ -55,13 +62,10 @@ pub struct DashboardView {
     /// Counts loads, so an answer about a server you already left is dropped.
     load_generation: u64,
     url_input: Entity<InputState>,
-    /// The public address of ricochet on an SSH host, behind your reverse proxy.
-    access_input: Entity<InputState>,
-    access_problem: Option<String>,
     adding_server: bool,
     add_problem: Option<String>,
     /// The managed server, its status, whether an operation runs on it and how it is reached, to load again when they change.
-    seen_managed: (Option<Server>, ServerStatus, bool, Option<Access>),
+    seen_managed: (Option<Server>, ServerStatus, bool, bool),
     web: web::Web,
     /// Whether a menu drops over the content, so the web UI must hide to let it show.
     covered: bool,
@@ -76,8 +80,6 @@ impl DashboardView {
     ) -> Self {
         let url_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("ricochet.example.com"));
-        let access_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("https://ricochet.example.com"));
         let subscriptions = vec![
             cx.observe(&server, |this, _, cx| {
                 let seen = this.managed_state(cx);
@@ -104,11 +106,9 @@ impl DashboardView {
             content: Content::NoServer,
             load_generation: 0,
             url_input,
-            access_input,
-            access_problem: None,
             adding_server: false,
             add_problem: None,
-            seen_managed: (None, ServerStatus::Stopped, false, None),
+            seen_managed: (None, ServerStatus::Stopped, false, false),
             web: web::Web::default(),
             covered: false,
             _subscriptions: subscriptions,
@@ -127,13 +127,13 @@ impl DashboardView {
             .then(|| Server::managed(&controller.connection, controller.dashboard()))
     }
 
-    fn managed_state(&self, cx: &App) -> (Option<Server>, ServerStatus, bool, Option<Access>) {
+    fn managed_state(&self, cx: &App) -> (Option<Server>, ServerStatus, bool, bool) {
         let controller = self.server.read(cx);
         (
             self.managed_server(cx),
             controller.status,
             controller.activity.is_some(),
-            controller.access(),
+            controller.uses_tunnel(),
         )
     }
 
@@ -273,7 +273,22 @@ impl DashboardView {
         cx.notify();
     }
 
-    fn add_server(&mut self, cx: &mut Context<Self>) {
+    /// The field you enter a server's address in.
+    pub fn address_input(&self) -> &Entity<InputState> {
+        &self.url_input
+    }
+
+    /// What is wrong with the address you entered, if anything.
+    pub fn address_problem(&self) -> Option<&str> {
+        self.add_problem.as_deref()
+    }
+
+    pub fn clear_address_problem(&mut self, cx: &mut Context<Self>) {
+        self.add_problem = None;
+        cx.notify();
+    }
+
+    pub fn add_server(&mut self, cx: &mut Context<Self>) {
         let text = self.url_input.read(cx).value().to_string();
         let Some(url) = normalize_url(&text) else {
             self.add_problem = Some(
@@ -285,6 +300,7 @@ impl DashboardView {
         self.add_problem = None;
         let server = self.store.add(&url);
         self.show_server(&server, cx);
+        cx.emit(ServerAdded);
     }
 
     pub fn remove_server(&mut self, server: &Server, cx: &mut Context<Self>) {
@@ -311,34 +327,19 @@ impl DashboardView {
                 cx.notify();
                 return;
             }
+            if !controller.reachable() {
+                self.content = Content::NoUrl;
+                cx.emit(OpenServerSettings);
+                cx.notify();
+                return;
+            }
             if controller.status != ServerStatus::Running {
                 self.content = Content::NotRunning;
                 cx.notify();
                 return;
             }
-            if !controller.reachable() {
-                self.content = Content::ChooseAccess;
-                cx.notify();
-                return;
-            }
         }
         self.show_web(server, cx);
-    }
-
-    /// Remembers the public address you entered for ricochet on the SSH host.
-    fn use_address(&mut self, cx: &mut Context<Self>) {
-        let text = self.access_input.read(cx).value().to_string();
-        let Some(url) = normalize_url(&text) else {
-            self.access_problem = Some(
-                "Enter the address your reverse proxy serves ricochet at, such as `https://ricochet.example.com`.".into(),
-            );
-            cx.notify();
-            return;
-        };
-        self.access_problem = None;
-        self.server.update(cx, |server, cx| {
-            server.set_access(Some(Access::Address { url }), cx)
-        });
     }
 
     /// Opens the tunnel to a managed server if you chose one, then shows the server's web UI.
@@ -347,8 +348,7 @@ impl DashboardView {
         cx.notify();
         let generation = self.load_generation;
         let controller = self.server.read(cx);
-        let backend = (server.managed && controller.access() == Some(Access::Tunnel))
-            .then(|| controller.backend());
+        let backend = (server.managed && controller.uses_tunnel()).then(|| controller.backend());
         let port = self.server.read(cx).proxy_port.unwrap_or(DEFAULT_PORT);
         let reached = cx.background_executor().spawn(async move {
             match backend {
@@ -474,73 +474,6 @@ impl DashboardView {
             )
     }
 
-    /// Offers the two ways to reach ricochet on an SSH host, recommending a reverse proxy over the tunnel.
-    fn choose_access(&self, cx: &mut Context<Self>) -> Div {
-        let controller = self.server.read(cx);
-        let host = controller.connection.name();
-        let port = controller.proxy_port.unwrap_or(DEFAULT_PORT);
-        let server = self.server.clone();
-        card(cx)
-            .child(heading(
-                "How should this app reach ricochet?",
-                Some(&format!(
-                    "ricochet runs on {host}, where it answers on port {port}."
-                )),
-                cx,
-            ))
-            .child(
-                div()
-                    .text_sm()
-                    .child(
-                        prose(format!(
-                            "We recommend putting a reverse proxy in front of it, so it has a public https address everyone can open. The reverse proxy guide shows how to set one up on {host}."
-                        ))
-                        .link("reverse proxy guide", REVERSE_PROXY_DOCS)
-                        .link_color(cx.theme().foreground),
-                    ),
-            )
-            .child(Input::new(&self.access_input))
-            .children(self.access_problem.clone().map(|problem| {
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(prose(problem))
-            }))
-            .child(
-                h_flex().justify_end().child(
-                    Button::new("use-address")
-                        .icon(ph("arrow-right"))
-                        .label("Use this address")
-                        .primary()
-                        .small()
-                        .on_click(cx.listener(|this, _, _, cx| this.use_address(cx))),
-                ),
-            )
-            .child(rule(cx))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(prose(format!(
-                        "No reverse proxy yet? This app can open an SSH tunnel to {host} while it runs, so only you can reach ricochet, from this computer."
-                    ))),
-            )
-            .child(
-                h_flex().child(
-                    Button::new("use-tunnel")
-                        .icon(ph("lock"))
-                        .label("Open an SSH tunnel")
-                        .outline()
-                        .small()
-                        .on_click(move |_, _, cx| {
-                            server.update(cx, |server, cx| {
-                                server.set_access(Some(Access::Tunnel), cx)
-                            })
-                        }),
-                ),
-            )
-    }
-
     fn body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if let Content::Web(url) = &self.content
             && !self.adding_server
@@ -557,7 +490,7 @@ impl DashboardView {
         match &self.content {
             Content::NoServer | Content::Web(_) => unreachable!("handled above"),
             Content::NotRunning => self.centered(self.not_running(cx), cx).into_any_element(),
-            Content::ChooseAccess => self.centered(self.choose_access(cx), cx).into_any_element(),
+            Content::NoUrl => div().into_any_element(),
             Content::Loading => self
                 .centered(h_flex().justify_center().child(Spinner::new()), cx)
                 .into_any_element(),

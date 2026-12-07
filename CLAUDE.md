@@ -42,7 +42,11 @@ Keep the ports already saved in `[network]` when saving, because ricochet holds 
 Stop ricochet on this computer when the app quits, start it again at launch, and leave it running when the app quits to relaunch its update.
 Install ricochet on an SSH host from its `.deb` or `.rpm` only after the person confirms the download and then the install on the review step, because a single action must never put a root system service on a server.
 Add only a drop-in to the package's `ricochet-server.service`, never a unit of the app's own, so a package upgrade keeps its unit.
-Run every command on an SSH host as root through `SshShell::script`, feeding a sudo password to `sudo -k -S` on stdin and keeping it in memory only, because the package's config, data, and unit belong to root.
+Run every command that changes ricochet's package, data or system service on an SSH host as root through `SshShell::script`, feeding a sudo password to `sudo -k -S` on stdin and keeping it in memory only, because the package's data and unit belong to root.
+Connect to an SSH host without its sudo password, run read-only checks through `Shell::run_unprivileged`, and ask for the password only when something needs root, because a server set up once should open without asking every launch.
+Give ricochet's config on an SSH host to the SSH login with mode 600, and read and write it as that login, because only the system service needs root, and the package's unit runs ricochet as root, which still reads it.
+Ask for the sudo password in a dialog that says restarting the `ricochet-server` systemd service requires root, and on a page of its own only during setup, so asking never moves the page or leaves you somewhere you can't navigate from.
+Never copy an SSH host's config to this computer, because it holds the sign-in client secret, the email password and the license key.
 Give the SSH tunnel its own connection with `ControlPath=none`, because a shared control master takes over the forward, lets `ssh` exit, and keeps the port after the app quits.
 Start the server on Windows through a `Run` entry under `HKCU` and `ricochet-launcher.exe`, because that needs no admin rights, and the launcher hides the console window and restarts the server after a crash.
 Spawn every process through `command::new`, because Windows flashes a console window for each console program the app runs.
@@ -100,7 +104,8 @@ Keep Cut, Copy, Paste and Select All in the app's Edit menu as `MenuItem::os_act
 Leave the web UI out of the workspace while the **App settings** dialog shows, rather than covering it, because the server menu uncovers the web UI when it closes, after the item that opened the dialog has run.
 Hand only `http` and `https` links from the webview to the browser, because content on the server can ask to open any URL.
 Keep the webview's cookies and storage in the app's data folder, because WebView2 can't write next to the program.
-Show an SSH host's web UI at the public address the person entered, and open a tunnel through `Backend::reach_dashboard` only when they chose one instead, because the app recommends a reverse proxy and never forwards a port unasked.
+Show an SSH host's web UI at ricochet's `url`, set in its Server settings, and open a tunnel through `Backend::reach_dashboard` only while **Use an SSH tunnel** is on, kept in `[desktop] ssh_tunnel`, a key ricochet ignores, because the app recommends a reverse proxy and never forwards a port unasked.
+Show the Server settings instead of the web UI for an SSH host with neither, rather than a page of its own.
 Link the AppImage against the system's GTK and WebKitGTK instead of bundling them, because WebKitGTK starts helper processes from fixed paths and needs the system's GLib.
 
 ## Uninstall
