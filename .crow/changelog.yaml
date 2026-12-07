@@ -14,7 +14,7 @@ labels:
 
 steps:
   'Upcoming changelog':
-    image: reg.ricochet.rs/docker.io/thegeeklab/git-sv:3.0.7
+    image: reg.ricochet.rs/docker.io/thegeeklab/git-sv:3.0.8
     environment:
       GH_TOKEN:
         from_secret: ricochet_issue_token

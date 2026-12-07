@@ -14,7 +14,7 @@ labels:
 
 steps:
   'Generate release notes':
-    image: reg.ricochet.rs/docker.io/thegeeklab/git-sv:3.0.7
+    image: reg.ricochet.rs/docker.io/thegeeklab/git-sv:3.0.8
     commands:
       - apk add --no-cache -q sed
       - git sv current-version
@@ -23,7 +23,7 @@ steps:
       - cat CHANGELOG.md
 
   'Publish GitHub release':
-    image: reg.ricochet.rs/docker.io/library/alpine:3.24
+    image: reg.ricochet.rs/docker.io/library/alpine:3.25
     depends_on:
       - 'Generate release notes'
     environment:

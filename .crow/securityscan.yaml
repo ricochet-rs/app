@@ -10,7 +10,7 @@ labels:
 
 steps:
   'Scan dependencies':
-    image: reg.ricochet.rs/docker.io/aquasec/trivy:0.74.0
+    image: reg.ricochet.rs/docker.io/aquasec/trivy:0.77.0
     environment:
       TRIVY_DISABLE_VEX_NOTICE: true
     commands:
@@ -18,7 +18,7 @@ steps:
       - cat scan.md
 
   'Update the dashboard issue':
-    image: reg.ricochet.rs/docker.io/library/alpine:3.24
+    image: reg.ricochet.rs/docker.io/library/alpine:3.25
     depends_on:
       - 'Scan dependencies'
     environment:

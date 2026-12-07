@@ -28,7 +28,7 @@ steps:
         just windows "$VERSION"
 
   'Attach the Windows zip':
-    image: reg.ricochet.rs/docker.io/library/alpine:3.24
+    image: reg.ricochet.rs/docker.io/library/alpine:3.25
     depends_on:
       - 'Build the Windows zip'
     environment:
