@@ -28,7 +28,7 @@ steps:
         just appimage "$VERSION"
 
   'Attach the AppImage':
-    image: reg.ricochet.rs/docker.io/library/alpine:3.24
+    image: reg.ricochet.rs/docker.io/library/alpine:3.25
     depends_on:
       - 'Build the AppImage'
     environment:
