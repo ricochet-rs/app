@@ -167,4 +167,5 @@ Exclude copied upstream files in both `prek.toml` and `_typos.toml`, because typ
 Keep the `rust-toolchain` manager disabled in `renovate.json`, because the toolchain follows ricochet's pin by hand.
 Hold `gtk` at the version wry's `webkit2gtk` links against, through `allowedVersions` in `renovate.json`, because only one `gtk-sys` may link `gtk-3`.
 Hold `wry` at the version `gpui-webview` depends on, through `allowedVersions` in `renovate.json`, because the app hands `gpui_webview::WebView::build` a `wry::WebViewBuilder`, which a second `wry` version can't match.
+Hold `gpui-pre` below 0.3.16 and the gpui-kit crates below 0.13, through `allowedVersions` in `renovate.json`, because 0.3.16 compiles its Windows shaders only with `fxc.exe` on Windows, and a cross-compiled build gets empty shaders that draw nothing.
 Leave automerge off for the GPUI crates, because no test renders the UI.

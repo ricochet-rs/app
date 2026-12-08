@@ -22,6 +22,18 @@
       "automerge": false
     },
     {
+      "description": "gpui-pre 0.3.16 compiles its Windows shaders only with fxc.exe on Windows, and no Windows agent exists to build the release.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["gpui-pre", "gpui-pre-platform"],
+      "allowedVersions": "<0.3.16"
+    },
+    {
+      "description": "gpui-kit 0.13 depends on gpui-pre 0.3.16.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["gpui-component", "gpui-kit-assets", "gpui-webview"],
+      "allowedVersions": "<0.13"
+    },
+    {
       "description": "ricochet's pin decides the toolchain, because the Apple Silicon agent only has the one ricochet uses.",
       "matchManagers": ["rust-toolchain"],
       "enabled": false
