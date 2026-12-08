@@ -9,3 +9,5 @@ extend-exclude = [
 [default.extend-identifiers]
 # `tasklist /FO CSV` selects the output format on Windows.
 FO = "FO"
+# `fxc /Fo` names the compiled shader file.
+Fo = "Fo"
