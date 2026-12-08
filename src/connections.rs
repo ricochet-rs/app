@@ -43,6 +43,9 @@ pub struct Store {
     /// The computer you were managing when you last quit.
     #[serde(default)]
     pub active: Option<Connection>,
+    /// The port ricochet answers on at each SSH host, for a host whose config this computer has no copy of yet.
+    #[serde(default)]
+    pub ports: std::collections::BTreeMap<String, u16>,
 }
 
 impl Store {
@@ -67,19 +70,24 @@ impl Store {
         }
     }
 
-    /// Remembers `connection` as the active one, and its host if it is new.
-    pub fn remember(&mut self, connection: &Connection) {
+    /// Remembers the host of `connection` if it is new, and reconnects to it at launch only while ricochet is `set_up` there.
+    pub fn remember(&mut self, connection: &Connection, set_up: bool) {
         if let Connection::Ssh { host } = connection
             && !self.saved.contains(host)
         {
             self.saved.push(host.clone());
         }
-        self.active = Some(connection.clone());
+        if set_up {
+            self.active = Some(connection.clone());
+        } else if self.active.as_ref() == Some(connection) {
+            self.active = Some(Connection::Local);
+        }
     }
 
     /// Forgets an SSH host you added, and stops making it the active one.
     pub fn forget(&mut self, host: &str) {
         self.saved.retain(|saved| saved != host);
+        self.ports.remove(host);
         if self.active
             == Some(Connection::Ssh {
                 host: host.to_owned(),
@@ -164,7 +172,7 @@ mod tests {
     fn choices_start_with_this_computer_and_dedupe_hosts() {
         let store = Store {
             saved: vec!["devbox".into()],
-            active: None,
+            ..Store::default()
         };
         let choices = store.choices(&["devbox".into(), "box2".into()]);
         assert_eq!(
@@ -184,9 +192,13 @@ mod tests {
     #[test]
     fn the_store_round_trips_through_json() {
         let mut store = Store::default();
-        store.remember(&Connection::Ssh {
-            host: "devbox".into(),
-        });
+        store.remember(
+            &Connection::Ssh {
+                host: "devbox".into(),
+            },
+            true,
+        );
+        store.ports.insert("devbox".into(), 6188);
         let text = serde_json::to_string(&store).unwrap();
         assert_eq!(serde_json::from_str::<Store>(&text).unwrap(), store);
         assert_eq!(store.saved, ["devbox"]);

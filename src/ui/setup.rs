@@ -4,7 +4,7 @@ use super::components::{
     callout, card, card_title, danger_button, error_alert, field, heading, prose, rule, segmented,
     selection_mark, setting_row, tab_bar,
 };
-use super::dashboard::{DashboardView, InstallInstead};
+use super::dashboard::{DashboardView, InstallInstead, OpenServerSettings, ServerAdded};
 use super::icons::ph;
 use super::section::SetupSection;
 use crate::config::section::{Field as _, SettingsSection as _};
@@ -63,6 +63,8 @@ struct SelectBinding {
 #[derive(Clone, Copy, PartialEq)]
 enum Step {
     Welcome,
+    /// Connecting to a server that already runs, by its address.
+    Connect,
     Target,
     SignIn,
     License,
@@ -110,14 +112,20 @@ pub struct SetupView {
     instance_subscriptions: Vec<Subscription>,
     /// The count of config reads from the computer being managed that the fields already show.
     seen_generation: u64,
-    /// Whether to keep a remote ricochet running after you log out of that computer.
-    keep_running: bool,
     page_scroll: ScrollHandle,
     machine_scroll: ScrollHandle,
     explorer_scroll: ScrollHandle,
     host_input: Entity<InputState>,
+    /// The sudo password of the SSH host being connected to, which the app keeps only in memory.
+    password_input: Entity<InputState>,
     /// The machine picked on the install location step, or `None` for the one managed now.
     target_choice: Option<Connection>,
+    /// Whether you chose a machine on the install location step, so setup moves on once the app connects to it.
+    continue_after_connect: bool,
+    /// Whether you stopped the program holding ricochet's port, so the save runs again once it quits.
+    retry_after_stop: bool,
+    /// Whether the sudo password dialog is open.
+    sudo_dialog: bool,
     /// The first-run screen being shown, or `None` once setup is behind you.
     onboarding: Option<Step>,
     section: SetupSection,
@@ -174,10 +182,25 @@ impl SetupView {
     ) -> Self {
         let saved = server.read(cx).saved.clone();
         let saved_issuer = saved.as_ref().map(|config| config.authentication.issuer());
-        let first_run = !server.read(cx).is_configured;
+        // While the app reconnects to an SSH host at launch, it hasn't read whether ricochet is set up there yet.
+        let first_run = !server.read(cx).is_configured && !server.read(cx).loading;
         let log_following = std::rc::Rc::new(std::cell::Cell::new(true));
         let host_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("my-server or user@host"));
+        let password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("sudo password")
+                .masked(true)
+        });
+        let password_enter = cx.subscribe_in(
+            &password_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_password(window, cx);
+                }
+            },
+        );
         let dashboard = cx.new(|cx| DashboardView::new(server.clone(), window, cx));
         let showing_added = dashboard.read(cx).added_server().is_some();
         let mut view = Self {
@@ -187,12 +210,15 @@ impl SetupView {
             app_settings: None,
             instance_subscriptions: Vec::new(),
             seen_generation: 0,
-            keep_running: true,
             page_scroll: ScrollHandle::default(),
             machine_scroll: ScrollHandle::default(),
             explorer_scroll: ScrollHandle::default(),
             host_input,
+            password_input,
             target_choice: None,
+            continue_after_connect: false,
+            retry_after_stop: false,
+            sudo_dialog: false,
             section: SetupSection::Authentication,
             users_tab: UsersTab::Settings,
             logging_tab: LoggingTab::Settings,
@@ -226,16 +252,47 @@ impl SetupView {
             changing_role: false,
             app_update: AppUpdate::Current,
             subscriptions: vec![
+                password_enter,
                 cx.observe(&dashboard, |_, _, cx| cx.notify()),
+                cx.subscribe(&dashboard, |this, _, _: &ServerAdded, cx| {
+                    if this.onboarding == Some(Step::Connect) {
+                        this.onboarding = None;
+                        this.show_content(cx);
+                    }
+                }),
+                cx.subscribe(&dashboard, |this, _, _: &OpenServerSettings, cx| {
+                    if this.showing_content && this.onboarding.is_none() {
+                        this.showing_content = false;
+                        this.select(SetupSection::Server, cx);
+                    }
+                }),
                 cx.subscribe(&dashboard, |this, _, _: &InstallInstead, cx| {
                     this.install_instead(cx)
                 }),
                 cx.observe_in(&server, window, |this, server, window, cx| {
-                    if this.reload_explorer_when_idle && server.read(cx).activity.is_none() {
+                    // An operation waiting for the sudo password runs again once you enter it, so it hasn't finished.
+                    let idle = server.read(cx).activity.is_none()
+                        && server.read(cx).needs_password.is_none();
+                    // The sudo prompt is a dialog over whatever shows, so asking never moves the page.
+                    let waiting = server.read(cx).needs_password.is_some();
+                    if waiting && this.onboarding.is_none() && !this.sudo_dialog {
+                        this.open_sudo_dialog(window, cx);
+                    }
+                    if this.sudo_dialog && !waiting && !server.read(cx).awaiting_sudo() {
+                        this.sudo_dialog = false;
+                        window.close_dialog(cx);
+                    }
+                    if this.reload_explorer_when_idle && idle {
                         this.reload_explorer_when_idle = false;
                         this.reload_explorer(cx);
                     }
-                    if this.submitted && server.read(cx).activity.is_none() {
+                    if this.retry_after_stop && idle {
+                        this.retry_after_stop = false;
+                        if server.read(cx).failure.is_none() {
+                            this.submit(cx);
+                        }
+                    }
+                    if this.submitted && idle {
                         this.submitted = false;
                         if server.read(cx).failure.is_none() {
                             this.saved_issuer = Some(this.config.authentication.issuer());
@@ -441,6 +498,12 @@ impl SetupView {
             authentication.sync_interval
         );
         bind!("server.port", "6188", false, server.port);
+        bind!(
+            "server.url",
+            "https://ricochet.example.com",
+            false,
+            server.url
+        );
         bind!(
             "server.license_key",
             "Paste your license key",
@@ -752,9 +815,13 @@ impl SetupView {
         self.target_choice = None;
         self.rebuild_rows(window, cx);
         self.sync_inputs(window, cx);
+        let chose_machine = std::mem::take(&mut self.continue_after_connect);
         self.onboarding = match (configured, self.onboarding) {
             (true, _) => None,
             (false, Some(Step::Installing | Step::Done | Step::Review | Step::License)) => {
+                self.onboarding
+            }
+            (false, Some(Step::Welcome | Step::Connect | Step::Target)) if !chose_machine => {
                 self.onboarding
             }
             (false, _) => Some(Step::SignIn),
@@ -780,6 +847,7 @@ impl SetupView {
                         this.people_failure = Some(Failure {
                             title: "Couldn't load users".into(),
                             message: error.to_string(),
+                            ..Failure::default()
                         });
                     }
                 }
@@ -806,6 +874,7 @@ impl SetupView {
                 this.people_failure = result.err().map(|error| Failure {
                     title: format!("Couldn't change {name}'s role"),
                     message: error.to_string(),
+                    ..Failure::default()
                 });
                 this.load_people(cx);
             });
@@ -827,6 +896,52 @@ impl SetupView {
         self.config.authentication.problem()
     }
 
+    /// The managed server's failure, with a link to the port setting and a button that stops the program holding the port when one does.
+    fn server_failure_alert(&self, failure: Failure, cx: &mut Context<Self>) -> Div {
+        let server = self.server.clone();
+        let alert = error_alert(
+            &failure.title,
+            &failure.message,
+            move |_, _, cx| server.update(cx, |server, cx| server.dismiss_failure(cx)),
+            cx,
+        );
+        let busy = self.server.read(cx).activity.is_some();
+        let stop = failure.port_holder.map(|listener| {
+            Button::new("stop-port-holder")
+                .icon(ph("stop"))
+                .child(prose(format!("Stop `{}`?", listener.name)))
+                .outline()
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.retry_after_stop = true;
+                    let listener = listener.clone();
+                    this.server
+                        .update(cx, |server, cx| server.stop_port_holder(listener, cx));
+                }))
+        });
+        let configure = failure.port_in_use.map(|_| {
+            Button::new("configure-ports")
+                .label("Configure ports")
+                .link()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.onboarding = None;
+                    this.select(SetupSection::Server, cx);
+                }))
+        });
+        v_flex()
+            .gap_3()
+            .child(alert)
+            .when(stop.is_some() || configure.is_some(), |alert| {
+                alert.child(
+                    h_flex()
+                        .gap_4()
+                        .items_center()
+                        .children(stop)
+                        .children(configure),
+                )
+            })
+    }
+
     fn submit(&mut self, cx: &mut Context<Self>) {
         if let Some(problem) = self.sign_in_problem() {
             self.select(SetupSection::Authentication, cx);
@@ -842,9 +957,8 @@ impl SetupView {
         }
         self.submitted = true;
         let config = self.config.clone();
-        let keep_running = self.keep_running && self.server.read(cx).connection.is_remote();
         self.server
-            .update(cx, |server, cx| server.set_up(config, keep_running, cx));
+            .update(cx, |server, cx| server.set_up(config, cx));
     }
 
     fn save_title(&self, cx: &App) -> &'static str {
@@ -1239,17 +1353,49 @@ impl SetupView {
                 cx,
             ))
         } else {
-            failure.map(|failure| {
-                let server = self.server.clone();
-                error_alert(
-                    &failure.title,
-                    &failure.message,
-                    move |_, _, cx| server.update(cx, |server, cx| server.dismiss_failure(cx)),
-                    cx,
-                )
-            })
+            failure.map(|failure| self.server_failure_alert(failure, cx))
         };
 
+        // A config root still owns can't be shown, and saving the empty form would overwrite it.
+        let locked = self.server.read(cx).config_locked;
+        let content = if locked {
+            self.locked_page(cx)
+        } else {
+            v_flex()
+                .gap_6()
+                .child(heading(
+                    self.section.title(),
+                    self.section.summary(remote_host.as_deref()).as_deref(),
+                    cx,
+                ))
+                .child(pane)
+                .into_any_element()
+        };
+        let bar = (!locked).then(|| {
+            h_flex()
+                .gap_3()
+                .items_center()
+                .children(activity.map(|activity| {
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(activity)
+                }))
+                .child(div().flex_1())
+                .child(
+                    Button::new("save")
+                        .icon(ph("rocket-launch"))
+                        .label(self.save_title(cx))
+                        .primary()
+                        .loading(busy)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
+                )
+        });
+        // The sudo dialog shows its own failure, such as a wrong password.
+        let alert = alert.filter(|_| !self.sudo_dialog);
+        let footer = (alert.is_some() || bar.is_some())
+            .then(|| v_flex().gap_3().p_4().children(alert).children(bar));
         v_flex()
             .flex_1()
             .min_w_0()
@@ -1260,42 +1406,57 @@ impl SetupView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(
-                        v_flex()
-                            .gap_6()
-                            .p_6()
-                            .child(heading(
-                                self.section.title(),
-                                self.section.summary(remote_host.as_deref()).as_deref(),
-                                cx,
-                            ))
-                            .child(pane),
-                    ),
+                    .child(div().p_6().child(content)),
             )
-            .child(rule(cx))
+            .when_some(footer, |page, footer| page.child(rule(cx)).child(footer))
+    }
+
+    /// What the settings page shows in place of a section while the SSH host's config still belongs to root.
+    fn locked_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let host = self.server.read(cx).connection.name();
+        v_flex()
+            .gap_4()
+            .child(heading(
+                &format!("The config file on `{host}` belongs to root"),
+                Some("Enter your `sudo` password once to make it yours."),
+                cx,
+            ))
             .child(
-                v_flex().gap_3().p_4().children(alert).child(
-                    h_flex()
-                        .gap_3()
-                        .items_center()
-                        .children(activity.map(|activity| {
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(activity)
-                        }))
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("save")
-                                .icon(ph("rocket-launch"))
-                                .label(self.save_title(cx))
-                                .primary()
-                                .loading(busy)
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
+                h_flex().child(
+                    Button::new("unlock-config")
+                        .icon(ph("lock"))
+                        .label("Unlock")
+                        .primary()
+                        .small()
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_sudo_dialog(window, cx)),
                         ),
                 ),
             )
+            .into_any_element()
+    }
+
+    /// Asks for the SSH host's sudo password in a dialog, naming the step that needs root.
+    pub(super) fn open_sudo_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sudo_dialog {
+            return;
+        }
+        self.sudo_dialog = true;
+        self.password_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, _, cx| sudo_dialog(&view, dialog, cx));
+        cx.notify();
+    }
+
+    /// Drops the operation waiting for the sudo password.
+    pub(super) fn cancel_sudo(&mut self, cx: &mut Context<Self>) {
+        self.submitted = false;
+        self.retry_after_stop = false;
+        self.server
+            .update(cx, |server, cx| server.cancel_password(cx));
     }
 
     // MARK: Field helpers
@@ -1381,7 +1542,7 @@ impl SetupView {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(description.to_owned())
+                            .child(prose(description.to_owned()))
                     })),
             )
             .child(Switch::new(id).checked(checked).on_click(cx.listener(
@@ -1900,16 +2061,47 @@ impl SetupView {
         } else {
             format!("ricochet will be available at {local_url}.")
         };
+        let controller = self.server.read(cx);
+        let remote_host = controller
+            .connection
+            .is_remote()
+            .then(|| controller.connection.name());
         let install = (!installed).then(|| {
             let server = self.server.clone();
+            let remote = remote_host.is_some();
             h_flex().child(
                 Button::new("install")
                     .icon(ph("download-simple"))
                     .child(prose("Install ricochet"))
                     .primary()
                     .small()
-                    .on_click(move |_, _, cx| server.update(cx, |server, cx| server.install(cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // An SSH host installs only after you confirm the package and the download on the review step.
+                        if remote {
+                            this.onboarding = Some(Step::Review);
+                            cx.notify();
+                        } else {
+                            server.update(cx, |server, cx| server.install(cx));
+                        }
+                    })),
             )
+        });
+        let access = remote_host.map(|_| {
+            card(cx)
+                .child(self.optional_text_field(
+                    "URL",
+                    "server.url",
+                    Some("The url that ricochet is accessed from."),
+                    cx,
+                ))
+                .child(self.toggle(
+                    "ssh-tunnel",
+                    "SSH tunnel",
+                    Some("Port forward to your local machine instead of using a public facing url. **Note**: this is required for managed auth."),
+                    self.config.server.tunnel,
+                    cx,
+                    |config, on| config.server.tunnel = on,
+                ))
         });
         v_flex()
             .gap_4()
@@ -1930,6 +2122,7 @@ impl SetupView {
                         cx,
                     )),
             )
+            .children(access)
             .children(install)
             .into_any_element()
     }
@@ -2677,10 +2870,119 @@ impl SetupView {
     }
 }
 
+/// The sudo password dialog: why the step needs root, the password field, and what to do next.
+fn sudo_dialog(
+    view: &Entity<SetupView>,
+    dialog: gpui_component::dialog::Dialog,
+    cx: &mut App,
+) -> gpui_component::dialog::Dialog {
+    let this = view.read(cx);
+    let password = this.password_input.clone();
+    let server = this.server.read(cx);
+    let host = server.connection.name();
+    let busy = server.activity.is_some();
+    let reason = if server.needs_password.is_none() && server.config_locked {
+        "The config file belongs to root. Enter your password once to make it yours.".to_owned()
+    } else {
+        "Restarting the `ricochet-server` systemd service requires root.".to_owned()
+    };
+    let problem = server
+        .failure
+        .clone()
+        .filter(|_| server.awaiting_sudo())
+        .map(|failure| failure.message);
+    let warning = cx.theme().warning;
+    let muted = cx.theme().muted_foreground;
+    let danger = cx.theme().danger;
+    let (cancel, submit, closed) = (view.clone(), view.clone(), view.downgrade());
+    dialog
+        .w(px(440.0))
+        .centered()
+        .title(
+            h_flex()
+                .gap_3()
+                .items_center()
+                .child(
+                    div()
+                        .size_8()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .bg(warning.opacity(0.15))
+                        .child(ph("lock").size_4().text_color(warning)),
+                )
+                .child(prose(format!("Sign in to `sudo` on `{host}`"))),
+        )
+        .child(
+            v_flex()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .text_sm()
+                        .child(prose(reason))
+                        .child(div().text_color(muted).child(prose(
+                            "Don't worry, the password never leaves your machine and never is persisted.",
+                        ))),
+                )
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(Input::new(&password))
+                        .children(problem.map(|problem| {
+                            div().text_sm().text_color(danger).child(prose(problem))
+                        })),
+                ),
+        )
+        .footer(
+            h_flex()
+                .w_full()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("sudo-cancel")
+                        .label("Cancel")
+                        .ghost()
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            cancel.update(cx, |this, cx| {
+                                this.sudo_dialog = false;
+                                this.cancel_sudo(cx);
+                            });
+                            window.close_dialog(cx);
+                        }),
+                )
+                .child(
+                    Button::new("sudo-continue")
+                        .label("Continue")
+                        .primary()
+                        .loading(busy)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            submit.update(cx, |this, cx| this.submit_password(window, cx))
+                        }),
+                ),
+        )
+        .on_close(move |_, _, cx| {
+            if let Some(view) = closed.upgrade() {
+                view.update(cx, |this, cx| {
+                    this.sudo_dialog = false;
+                    if this.server.read(cx).awaiting_sudo() {
+                        this.cancel_sudo(cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+}
+
 impl Render for SetupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let added = self.dashboard.read(cx).added_server().is_some();
         let shows_dashboard = self.onboarding.is_none()
+            && self.server.read(cx).needs_password.is_none()
+            && !self.sudo_dialog
             && !(self.server.read(cx).loading && !added)
             && self.instance_inputs.is_none()
             && self.app_settings.is_none()
@@ -2690,9 +2992,15 @@ impl Render for SetupView {
                 .update(cx, |dashboard, cx| dashboard.hide_web(cx));
         }
         let connecting = self.server.read(cx).loading && !added;
-        let controls = (self.onboarding.is_none() && !connecting).then(|| self.controls(cx));
+        // Only setup asks on a page of its own: everywhere else the settings page asks.
+        let asking_password =
+            self.onboarding.is_some() && self.server.read(cx).needs_password.is_some();
+        let controls = (self.onboarding.is_none() && !connecting && !asking_password)
+            .then(|| self.controls(cx));
         let update_bar = controls.as_ref().and_then(|_| self.app_update_bar(cx));
-        let body = if let Some(step) = self.onboarding {
+        let body = if asking_password {
+            self.password_view(cx)
+        } else if let Some(step) = self.onboarding {
             self.onboarding_view(step, cx)
         } else if connecting {
             self.connecting_view(cx)

@@ -21,6 +21,16 @@ pub struct InstallInstead;
 
 impl gpui::EventEmitter<InstallInstead> for DashboardView {}
 
+/// Tells the window that a server was added by address and now shows.
+pub struct ServerAdded;
+
+impl gpui::EventEmitter<ServerAdded> for DashboardView {}
+
+/// Asks the window to show the server settings, because the SSH host shown needs its URL set there.
+pub struct OpenServerSettings;
+
+impl gpui::EventEmitter<OpenServerSettings> for DashboardView {}
+
 /// An edit to an instance on the All instances page.
 pub enum InstanceChange {
     Name(String),
@@ -37,6 +47,8 @@ enum Content {
     NoServer,
     /// The managed server is installed but not running.
     NotRunning,
+    /// ricochet runs on an SSH host whose settings have neither a URL nor the SSH tunnel, so the window shows them.
+    NoUrl,
     Loading,
     Failed(String),
     /// The server's web UI, at this address.
@@ -52,8 +64,8 @@ pub struct DashboardView {
     url_input: Entity<InputState>,
     adding_server: bool,
     add_problem: Option<String>,
-    /// The managed server, its status and whether an operation runs on it, to load again when they change.
-    seen_managed: (Option<Server>, ServerStatus, bool),
+    /// The managed server, its status, whether an operation runs on it and how it is reached, to load again when they change.
+    seen_managed: (Option<Server>, ServerStatus, bool, bool),
     web: web::Web,
     /// Whether a menu drops over the content, so the web UI must hide to let it show.
     covered: bool,
@@ -74,7 +86,7 @@ impl DashboardView {
                 if seen != this.seen_managed {
                     let showing_managed = this.active_server(cx).is_none_or(|s| s.managed);
                     let (before, now) = (&this.seen_managed, &seen);
-                    let changed = (&before.0, before.1) != (&now.0, now.1);
+                    let changed = (&before.0, before.1, &before.3) != (&now.0, now.1, &now.3);
                     let waited = before.2 && !now.2 && matches!(this.content, Content::Loading);
                     this.seen_managed = seen;
                     if showing_managed && (changed || waited) {
@@ -96,7 +108,7 @@ impl DashboardView {
             url_input,
             adding_server: false,
             add_problem: None,
-            seen_managed: (None, ServerStatus::Stopped, false),
+            seen_managed: (None, ServerStatus::Stopped, false, false),
             web: web::Web::default(),
             covered: false,
             _subscriptions: subscriptions,
@@ -115,12 +127,13 @@ impl DashboardView {
             .then(|| Server::managed(&controller.connection, controller.dashboard()))
     }
 
-    fn managed_state(&self, cx: &App) -> (Option<Server>, ServerStatus, bool) {
+    fn managed_state(&self, cx: &App) -> (Option<Server>, ServerStatus, bool, bool) {
         let controller = self.server.read(cx);
         (
             self.managed_server(cx),
             controller.status,
             controller.activity.is_some(),
+            controller.uses_tunnel(),
         )
     }
 
@@ -260,7 +273,22 @@ impl DashboardView {
         cx.notify();
     }
 
-    fn add_server(&mut self, cx: &mut Context<Self>) {
+    /// The field you enter a server's address in.
+    pub fn address_input(&self) -> &Entity<InputState> {
+        &self.url_input
+    }
+
+    /// What is wrong with the address you entered, if anything.
+    pub fn address_problem(&self) -> Option<&str> {
+        self.add_problem.as_deref()
+    }
+
+    pub fn clear_address_problem(&mut self, cx: &mut Context<Self>) {
+        self.add_problem = None;
+        cx.notify();
+    }
+
+    pub fn add_server(&mut self, cx: &mut Context<Self>) {
         let text = self.url_input.read(cx).value().to_string();
         let Some(url) = normalize_url(&text) else {
             self.add_problem = Some(
@@ -272,6 +300,7 @@ impl DashboardView {
         self.add_problem = None;
         let server = self.store.add(&url);
         self.show_server(&server, cx);
+        cx.emit(ServerAdded);
     }
 
     pub fn remove_server(&mut self, server: &Server, cx: &mut Context<Self>) {
@@ -298,6 +327,12 @@ impl DashboardView {
                 cx.notify();
                 return;
             }
+            if !controller.reachable() {
+                self.content = Content::NoUrl;
+                cx.emit(OpenServerSettings);
+                cx.notify();
+                return;
+            }
             if controller.status != ServerStatus::Running {
                 self.content = Content::NotRunning;
                 cx.notify();
@@ -307,12 +342,13 @@ impl DashboardView {
         self.show_web(server, cx);
     }
 
-    /// Opens the tunnel to a managed server if it needs one, then shows the server's web UI.
+    /// Opens the tunnel to a managed server if you chose one, then shows the server's web UI.
     fn show_web(&mut self, server: Server, cx: &mut Context<Self>) {
         self.content = Content::Loading;
         cx.notify();
         let generation = self.load_generation;
-        let backend = server.managed.then(|| self.server.read(cx).backend());
+        let controller = self.server.read(cx);
+        let backend = (server.managed && controller.uses_tunnel()).then(|| controller.backend());
         let port = self.server.read(cx).proxy_port.unwrap_or(DEFAULT_PORT);
         let reached = cx.background_executor().spawn(async move {
             match backend {
@@ -454,6 +490,7 @@ impl DashboardView {
         match &self.content {
             Content::NoServer | Content::Web(_) => unreachable!("handled above"),
             Content::NotRunning => self.centered(self.not_running(cx), cx).into_any_element(),
+            Content::NoUrl => div().into_any_element(),
             Content::Loading => self
                 .centered(h_flex().justify_center().child(Spinner::new()), cx)
                 .into_any_element(),

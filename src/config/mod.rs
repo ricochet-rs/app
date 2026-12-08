@@ -56,7 +56,7 @@ impl ServerConfig {
     }
 
     pub fn redirect_url(&self) -> String {
-        self.local_url() + "/oauth/callback"
+        self.server.public_url().unwrap_or_else(|| self.local_url()) + "/oauth/callback"
     }
 
     /// Every pane's answers as saved in `table`, the parsed `ricochet-config.toml`.
@@ -213,6 +213,7 @@ entity_id = "https://old.example.com"
             server: ServerSettings {
                 port: "7000".into(),
                 license_key: "KEY".into(),
+                ..ServerSettings::default()
             },
             users: UserSettings {
                 default_role: Role::Consumer,

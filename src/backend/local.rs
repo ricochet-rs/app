@@ -1,4 +1,4 @@
-use super::{Backend, DirEntry, sort_entries};
+use super::{Backend, DirEntry, Listener, sort_entries};
 use crate::command;
 use crate::config::ServerConfig;
 use crate::error::{AppError, Result};
@@ -100,6 +100,48 @@ impl Backend for LocalBackend {
 
     fn is_port_free(&self, port: u16) -> bool {
         NetworkPorts::is_free(port)
+    }
+
+    fn port_holder(&self, port: u16) -> Option<Listener> {
+        if cfg!(target_os = "macos") {
+            let address = format!("-iTCP:{port}");
+            let result = command::run(
+                "/usr/sbin/lsof",
+                &["-nP", &address, "-sTCP:LISTEN", "-Fpc"],
+                &[],
+            )
+            .ok()?;
+            super::listener_in_lsof(&result.stdout, port)
+        } else if cfg!(windows) {
+            let netstat = command::run("netstat", &["-ano", "-p", "TCP"], &[]).ok()?;
+            let pid = super::pid_in_netstat(&netstat.stdout, port)?;
+            let filter = format!("PID eq {pid}");
+            let tasklist =
+                command::run("tasklist", &["/FI", &filter, "/FO", "CSV", "/NH"], &[]).ok()?;
+            let name = super::name_in_tasklist(&tasklist.stdout)?;
+            Some(Listener { port, pid, name })
+        } else {
+            let filter = format!("sport = :{port}");
+            let result = command::run("ss", &["-ltnpH", &filter], &[]).ok()?;
+            super::listener_in_ss(&result.stdout, port)
+        }
+    }
+
+    fn stop_process(&self, pid: u32) -> Result<()> {
+        let pid_text = pid.to_string();
+        let result = if cfg!(windows) {
+            command::run("taskkill", &["/PID", &pid_text], &[])?
+        } else {
+            command::run("kill", &["-15", &pid_text], &[])?
+        };
+        if result.success {
+            Ok(())
+        } else {
+            Err(AppError::UserCommand(format!(
+                "Couldn't stop process {pid}. {}",
+                result.output()
+            )))
+        }
     }
 
     fn move_taken_ports(&self) -> Result<()> {

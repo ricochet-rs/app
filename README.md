@@ -40,7 +40,13 @@ That's it. ricochet runs in the background, and you can come back to the app any
 The ricochet native app can use your existing SSH connections to install ricochet on any of your machines.
 Every host from your SSH config shows up in the app, and you can add one with `user@host`.
 
-Each SSH host is expected to be a Linux machine you can reach with key-based SSH access.
+Each SSH host is expected to be a Debian, Ubuntu, RHEL or AlmaLinux machine you can reach with key-based SSH access.
+The app installs ricochet's `.deb` or `.rpm` package there as a system service, so it asks for your sudo password unless you sign in as root or `sudo` needs none.
+It downloads the package only after you confirm, and installs it only after you confirm again.
+
+Once ricochet runs, choose how the app reaches it.
+We recommend a reverse proxy with a public https address, which the [reverse proxy guide](https://docs.ricochet.rs/latest/admin/installation/4-reverse-proxy/) explains.
+The app can open an SSH tunnel instead, which only you can use, from this computer.
 
 ## See your content
 

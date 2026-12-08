@@ -3,7 +3,7 @@
 use super::{SetupView, Step};
 use crate::config::section::{Field as _, SettingsSection as _};
 use crate::connections::Connection;
-use crate::ui::components::{error_alert, field, prose};
+use crate::ui::components::{Prose, error_alert, field, prose};
 use crate::ui::icons::ph;
 use crate::ui::theme::Palette;
 use gpui::prelude::*;
@@ -22,6 +22,7 @@ const INSTALL_STAGES: [&str; 4] = [
 ];
 
 const STEPS: usize = 3;
+const PAGE_WIDTH: f32 = 540.0;
 const COMMUNITY_EDITION_DOCS: &str =
     "https://docs.ricochet.rs/latest/admin/pricing/5-community-edition/";
 const MACHINE_ROW_HEIGHT: f32 = 60.0;
@@ -31,7 +32,7 @@ const VISIBLE_MACHINES: usize = 5;
 fn stage_of(activity: &str) -> usize {
     match activity.split_whitespace().next() {
         Some("Checking") | Some("Stopping") => 0,
-        Some("Downloading") => 1,
+        Some("Downloading" | "Installing") => 1,
         Some("Writing") => 2,
         _ => 3,
     }
@@ -49,7 +50,11 @@ impl Step {
     }
 
     fn width(self) -> f32 {
-        if self == Self::SignIn { 680.0 } else { 540.0 }
+        if self == Self::SignIn {
+            680.0
+        } else {
+            PAGE_WIDTH
+        }
     }
 }
 
@@ -57,6 +62,7 @@ impl SetupView {
     pub(super) fn onboarding_view(&mut self, step: Step, cx: &mut Context<Self>) -> AnyElement {
         let (title, subtitle, body) = match step {
             Step::Welcome => self.welcome(cx),
+            Step::Connect => self.connect_step(cx),
             Step::Target => self.target_step(cx),
             Step::SignIn => (
                 "Configure authentication".into(),
@@ -75,6 +81,21 @@ impl SetupView {
         } else {
             prose(subtitle)
         };
+        let footer = self.onboarding_footer(step, cx);
+        self.wizard_page(Some(step), title, subtitle_text, body, footer, cx)
+    }
+
+    /// A setup screen: progress while onboarding, a title over a subtitle, the body, and a footer with its buttons.
+    fn wizard_page(
+        &self,
+        step: Option<Step>,
+        title: String,
+        subtitle: Prose,
+        body: AnyElement,
+        footer: Div,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let width = step.map_or(PAGE_WIDTH, Step::width);
         v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -97,12 +118,14 @@ impl SetupView {
                                     .px_8()
                                     .pt_12()
                                     .pb_10()
+                                    // A page outside setup has no progress to line up with, so it sits in the middle.
+                                    .when(step.is_none(), |page| page.min_h_full().items_center())
                                     .child(
                                         v_flex()
                                             .w_full()
-                                            .max_w(px(step.width()))
+                                            .max_w(px(width))
                                             .gap_8()
-                                            .child(self.progress(step, cx))
+                                            .children(step.map(|step| self.progress(step, cx)))
                                             .child(
                                                 v_flex()
                                                     .gap_2()
@@ -115,7 +138,7 @@ impl SetupView {
                                                     .child(
                                                         div()
                                                             .text_color(cx.theme().muted_foreground)
-                                                            .child(subtitle_text),
+                                                            .child(subtitle),
                                                     ),
                                             )
                                             .child(body),
@@ -124,14 +147,14 @@ impl SetupView {
                     )
                     .vertical_scrollbar(&self.page_scroll),
             )
-            .child(self.onboarding_footer(step, cx))
+            .child(footer)
             .into_any_element()
     }
 
     /// A step count over four bars that fill as the person moves through the choices.
     fn progress(&self, step: Step, cx: &Context<Self>) -> Div {
         let reached = step.number().unwrap_or(match step {
-            Step::Welcome | Step::Target => 0,
+            Step::Welcome | Step::Connect | Step::Target => 0,
             _ => STEPS,
         });
         v_flex()
@@ -175,6 +198,72 @@ impl SetupView {
             .into_any_element()
     }
 
+    /// Asks for the sudo password of the SSH host being managed, which the app keeps only while it runs.
+    pub(super) fn password_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let server = self.server.read(cx);
+        let connection = server
+            .needs_password
+            .clone()
+            .unwrap_or_else(|| server.connection.clone());
+        let busy = server.activity.is_some();
+        let failure = server.failure.clone();
+        let host = connection.name();
+        let alert = failure.map(|failure| {
+            let server = self.server.clone();
+            error_alert(
+                &failure.title,
+                &failure.message,
+                move |_, _, cx| server.update(cx, |server, cx| server.dismiss_failure(cx)),
+                cx,
+            )
+        });
+        let connect = Button::new("sudo-connect")
+            .label("Connect")
+            .icon(ph("arrow-right"))
+            .primary()
+            .loading(busy)
+            .disabled(busy)
+            .on_click(cx.listener(|this, _, window, cx| this.submit_password(window, cx)));
+        let step = self.onboarding;
+        let cancel = Button::new("sudo-cancel")
+            .label(if step.is_some() { "Back" } else { "Cancel" })
+            .when(step.is_some(), |button| button.icon(ph("arrow-left")))
+            .ghost()
+            .disabled(busy)
+            .on_click(cx.listener(|this, _, _, cx| this.cancel_sudo(cx)));
+        let width = step.map_or(PAGE_WIDTH, Step::width);
+        let footer = self.wizard_footer(
+            width,
+            Some(cancel.into_any_element()),
+            Some(connect.into_any_element()),
+            cx,
+        );
+        self.wizard_page(
+            step,
+            format!("Sign in to `sudo` on `{host}`"),
+            prose("Managing ricochet's system service requires root. Don't worry, the password never leaves your machine and never is persisted."),
+            v_flex()
+                .gap_3()
+                .children(alert)
+                .child(gpui_component::input::Input::new(&self.password_input))
+                .into_any_element(),
+            footer,
+            cx,
+        )
+    }
+
+    /// Hands the SSH host the sudo password entered, and clears the field.
+    pub(super) fn submit_password(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if self.server.read(cx).activity.is_some() {
+            return;
+        }
+        let password = self.password_input.read(cx).value().to_string();
+        self.password_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.server
+            .update(cx, |server, cx| server.enter_sudo_password(password, cx));
+    }
+
     fn welcome(&self, cx: &mut Context<Self>) -> (String, String, AnyElement) {
         let row = |icon: &'static str, title: &'static str, text: &'static str| {
             h_flex()
@@ -202,27 +291,128 @@ impl SetupView {
                         ),
                 )
         };
+        let features = v_flex()
+            .gap_5()
+            .child(row(
+                "desktop",
+                "Right on your computer",
+                "ricochet installs on this computer, ready for the content you publish.",
+            ))
+            .child(row(
+                "power",
+                "Always running",
+                "ricochet runs in the background and starts back up on its own.",
+            ))
+            .child(row(
+                "sliders-horizontal",
+                "Everything in one place",
+                "Manage authentication, packages, logging, and users right from this app.",
+            ));
+        let (border, background, muted, muted_foreground) = (
+            cx.theme().border,
+            Palette::card(cx),
+            cx.theme().muted,
+            cx.theme().muted_foreground,
+        );
+        let choice =
+            |id: &'static str, icon: &'static str, title: &'static str, text: &'static str| {
+                v_flex()
+                    .id(id)
+                    .flex_1()
+                    .min_w_0()
+                    .gap_3()
+                    .p_4()
+                    .border_1()
+                    .border_color(border)
+                    .bg(background)
+                    .cursor_pointer()
+                    .hover(move |card| card.bg(muted))
+                    .child(
+                        div()
+                            .size(px(32.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(muted)
+                            .child(ph(icon).size_4()),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(muted_foreground)
+                                    .child(prose(text)),
+                            ),
+                    )
+            };
+        let cards = h_flex()
+            .gap_3()
+            .items_stretch()
+            .child(
+                choice(
+                    "connect-existing",
+                    "globe",
+                    "Connect to an existing server",
+                    "Already running ricochet somewhere?",
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.show_connect_step(cx))),
+            )
+            .child(
+                choice(
+                    "install-linux",
+                    "hard-drives",
+                    "Install on Linux",
+                    "Install ricochet on a Linux server via SSH.",
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.onboarding = Some(Step::Target);
+                    this.problem = None;
+                    cx.notify();
+                })),
+            );
         (
             "Welcome to ricochet".into(),
             "Install ricochet or manage an existing server.".into(),
             v_flex()
-                .gap_5()
-                .child(row(
-                    "desktop",
-                    "Right on your computer",
-                    "ricochet installs on this computer, ready for the content you publish.",
-                ))
-                .child(row(
-                    "power",
-                    "Always running",
-                    "ricochet runs in the background and starts back up on its own.",
-                ))
-                .child(row(
-                    "sliders-horizontal",
-                    "Everything in one place",
-                    "Manage authentication, packages, logging, and users right from this app.",
-                ))
+                .gap_8()
+                .child(features)
+                .child(cards)
                 .into_any_element(),
+        )
+    }
+
+    fn show_connect_step(&mut self, cx: &mut Context<Self>) {
+        self.dashboard
+            .update(cx, |dashboard, cx| dashboard.clear_address_problem(cx));
+        self.onboarding = Some(Step::Connect);
+        self.problem = None;
+        cx.notify();
+    }
+
+    fn connect_step(&self, cx: &mut Context<Self>) -> (String, String, AnyElement) {
+        let dashboard = self.dashboard.read(cx);
+        let problem = dashboard.address_problem().map(|problem| {
+            div()
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .child(prose(problem.to_owned()))
+        });
+        (
+            "Connect to an existing server".into(),
+            "Enter the address you open ricochet at in your browser.".into(),
+            field(
+                "Address",
+                None,
+                v_flex()
+                    .gap_1p5()
+                    .child(gpui_component::input::Input::new(dashboard.address_input()))
+                    .children(problem),
+                cx,
+            )
+            .into_any_element(),
         )
     }
 
@@ -345,6 +535,7 @@ impl SetupView {
                     return;
                 }
                 this.problem = None;
+                this.continue_after_connect = true;
                 this.host_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 this.server
@@ -417,6 +608,7 @@ impl SetupView {
         let server = self.server.read(cx);
         let remote = server.connection.is_remote();
         let machine = server.connection.name();
+        let installed = server.installed.is_some();
         let (auth_icon, signin) = if auth.managed {
             ("shield-check", "Managed".to_owned())
         } else {
@@ -427,15 +619,27 @@ impl SetupView {
         } else {
             "Community Edition"
         };
-        let rows = [
-            (
-                if remote { "hard-drives" } else { "desktop" },
-                "Machine",
-                machine.clone(),
-            ),
-            (auth_icon, "Authentication", signin),
-            ("file-text", "License", license.to_owned()),
-        ];
+        let mut rows = vec![(
+            if remote { "hard-drives" } else { "desktop" },
+            "Machine",
+            machine.clone(),
+        )];
+        if remote && !installed {
+            let release = server.downloaded.as_ref().or(server.latest());
+            let package = release
+                .and_then(|release| server.backend().package_name(release))
+                .unwrap_or_else(|| "The latest ricochet package".to_owned());
+            rows.push(("package", "Package", package));
+        }
+        if remote {
+            rows.push((
+                "hard-drives",
+                "Install location",
+                "/usr/bin/ricochet and /var/lib/ricochet".to_owned(),
+            ));
+        }
+        rows.push((auth_icon, "Authentication", signin));
+        rows.push(("file-text", "License", license.to_owned()));
         let summary = v_flex()
             .border_1()
             .border_color(cx.theme().border)
@@ -466,55 +670,68 @@ impl SetupView {
                                     .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
+                                    .font_family(cx.theme().mono_font_family.clone())
                                     .child(value),
                             )
                     }),
             );
-        let keep_running = remote.then(|| {
+        let staged = remote && !installed;
+        let note = staged.then(|| {
+            let text = match (&server.activity, &server.downloaded) {
+                (Some(activity), _) => format!("{activity}…"),
+                (None, Some(_)) => {
+                    "The `ricochet-server` system service will be installed using `sudo`."
+                        .to_owned()
+                }
+                (None, None) => {
+                    "You'll be prompted to install once downloading has completed.".to_owned()
+                }
+            };
             h_flex()
-                .gap_4()
+                .gap_3()
                 .px_4()
                 .py_3()
                 .items_center()
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(Palette::card(cx))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child("Keep running after you log out"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(prose(format!(
-                                    "Otherwise ricochet stops when you log out of {machine}."
-                                ))),
-                        ),
-                )
-                .child(
-                    gpui_component::switch::Switch::new("keep-running")
-                        .checked(self.keep_running)
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.keep_running = *checked;
-                            cx.notify();
-                        })),
-                )
+                .child(if server.activity.is_some() {
+                    Spinner::new().into_any_element()
+                } else {
+                    ph("info")
+                        .size_4()
+                        .text_color(cx.theme().muted_foreground)
+                        .into_any_element()
+                })
+                .child(div().flex_1().min_w_0().text_sm().child(prose(text)))
         });
+        let alert = staged
+            .then(|| server.failure.clone())
+            .flatten()
+            .map(|failure| {
+                let server = self.server.clone();
+                error_alert(
+                    &failure.title,
+                    &failure.message,
+                    move |_, _, cx| server.update(cx, |server, cx| server.dismiss_failure(cx)),
+                    cx,
+                )
+            });
+        let subtitle = if !staged {
+            "We'll download ricochet and get it running in the background.".to_owned()
+        } else if server.downloaded.is_some() {
+            format!("Confirm to install ricochet on {machine}.")
+        } else {
+            format!("Check where ricochet goes before anything is downloaded to {machine}.")
+        };
         (
             "Ready to install".into(),
-            "We'll download ricochet and get it running in the background.".into(),
+            subtitle,
             v_flex()
                 .gap_3()
                 .child(summary)
-                .children(keep_running)
+                .children(note)
+                .children(alert)
                 .into_any_element(),
         )
     }
@@ -524,11 +741,32 @@ impl SetupView {
         let activity = server.activity.clone();
         let failure = server.failure.clone();
         let current = activity.as_deref().map(stage_of);
+        let remote = server.connection.is_remote();
+        let port_in_use = failure.as_ref().and_then(|failure| failure.port_in_use);
+        // `installed` comes from `ricochet-server --version`, which the controller runs after every operation.
+        let installed = server.installed.is_some();
+        let finished_stages = if port_in_use.is_some() && installed {
+            2
+        } else {
+            0
+        };
         let list = v_flex()
             .gap_3()
             .children(INSTALL_STAGES.iter().enumerate().map(|(i, label)| {
+                let label = if remote && i == 1 {
+                    "Installing the package"
+                } else {
+                    label
+                };
                 let (marker, muted) = match (current, &failure) {
                     (Some(c), _) if i < c => (
+                        ph("check-circle")
+                            .size_5()
+                            .text_color(cx.theme().success)
+                            .into_any_element(),
+                        false,
+                    ),
+                    (None, _) if i < finished_stages => (
                         ph("check-circle")
                             .size_5()
                             .text_color(cx.theme().success)
@@ -563,29 +801,33 @@ impl SetupView {
                             } else {
                                 cx.theme().foreground
                             })
-                            .child(prose(*label)),
+                            .child(prose(label)),
                     )
             }));
-        let alert = failure.map(|failure| {
-            let server = self.server.clone();
-            error_alert(
-                &failure.title,
-                &failure.message,
-                move |_, _, cx| server.update(cx, |server, cx| server.dismiss_failure(cx)),
-                cx,
-            )
-        });
+        let alert = failure.map(|failure| self.server_failure_alert(failure, cx));
+        let (title, subtitle) = match (port_in_use, installed, alert.is_some()) {
+            (Some(port), true, _) => (
+                "ricochet is installed".to_owned(),
+                format!(
+                    "It can't start while port {port} is in use. Stop what's using it, or change ricochet's port."
+                ),
+            ),
+            (Some(port), false, _) => (
+                format!("Port {port} is in use"),
+                "Stop what's using it, or change ricochet's port.".to_owned(),
+            ),
+            (None, _, true) => (
+                "Something went wrong".to_owned(),
+                "Check the error below and try again.".to_owned(),
+            ),
+            (None, _, false) => (
+                "Installing ricochet".to_owned(),
+                "This usually takes under a minute.".to_owned(),
+            ),
+        };
         (
-            if alert.is_some() {
-                "Something went wrong".to_owned()
-            } else {
-                "Installing ricochet".to_owned()
-            },
-            if alert.is_some() {
-                "Check the error below and try again.".to_owned()
-            } else {
-                "This usually takes under a minute.".to_owned()
-            },
+            title,
+            subtitle,
             v_flex()
                 .gap_6()
                 .child(list)
@@ -617,6 +859,12 @@ impl SetupView {
 
     fn onboarding_footer(&self, step: Step, cx: &mut Context<Self>) -> Div {
         let busy = self.server.read(cx).activity.is_some();
+        let port_in_use = self
+            .server
+            .read(cx)
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.port_in_use.is_some());
         let back = |to: Step, cx: &mut Context<Self>| {
             Button::new("wizard-back")
                 .icon(ph("arrow-left"))
@@ -649,33 +897,38 @@ impl SetupView {
                     }
                 }))
         };
-        let connect_to_server = |cx: &mut Context<Self>| {
-            Button::new("connect-to-server")
-                .icon(ph("globe"))
-                .label("Connect to a server")
-                .outline()
-                .on_click(cx.listener(|this, _, _, cx| this.add_server(cx)))
-        };
         let c = &self.config;
         let (left, right): (Option<AnyElement>, Option<AnyElement>) = match step {
             Step::Welcome => (
                 Some(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("advanced")
-                                .label("Skip to settings")
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.onboarding = None;
-                                    this.showing_content = false;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(connect_to_server(cx))
+                    Button::new("advanced")
+                        .label("Skip to settings")
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.onboarding = None;
+                            this.showing_content = false;
+                            cx.notify();
+                        }))
                         .into_any_element(),
                 ),
-                Some(next("Get started", "arrow-right", Step::SignIn, None, cx).into_any_element()),
+                Some(
+                    next("Install locally", "arrow-right", Step::SignIn, None, cx)
+                        .into_any_element(),
+                ),
+            ),
+            Step::Connect => (
+                Some(back(Step::Welcome, cx).into_any_element()),
+                Some(
+                    Button::new("connect-address")
+                        .label("Connect")
+                        .icon(ph("arrow-right"))
+                        .primary()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dashboard
+                                .update(cx, |dashboard, cx| dashboard.add_server(cx));
+                        }))
+                        .into_any_element(),
+                ),
             ),
             Step::Target => {
                 let chosen = self.chosen_target(cx);
@@ -684,13 +937,7 @@ impl SetupView {
                     Connection::Ssh { host } => format!("Use {host}"),
                 };
                 (
-                    Some(
-                        h_flex()
-                            .gap_2()
-                            .child(back(Step::Welcome, cx))
-                            .child(connect_to_server(cx))
-                            .into_any_element(),
-                    ),
+                    Some(back(Step::Welcome, cx).into_any_element()),
                     Some(
                         Button::new("wizard-use-target")
                             .label(label)
@@ -699,11 +946,19 @@ impl SetupView {
                             .loading(busy)
                             .disabled(busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.server.read(cx).activity.is_none() {
-                                    let target = chosen.clone();
-                                    this.server
-                                        .update(cx, |server, cx| server.switch(target, cx));
+                                let server = this.server.read(cx);
+                                if server.activity.is_some() {
+                                    return;
                                 }
+                                if server.connection == chosen && !server.loading {
+                                    this.onboarding = Some(Step::SignIn);
+                                    cx.notify();
+                                    return;
+                                }
+                                this.continue_after_connect = true;
+                                let target = chosen.clone();
+                                this.server
+                                    .update(cx, |server, cx| server.switch(target, cx));
                             }))
                             .into_any_element(),
                     ),
@@ -746,27 +1001,47 @@ impl SetupView {
                     .into_any_element(),
                 ),
             ),
-            Step::Review => (
-                Some(back(Step::License, cx).into_any_element()),
-                Some(
+            Step::Review => {
+                let server = self.server.read(cx);
+                let installed = server.installed.is_some();
+                let needs_download =
+                    server.connection.is_remote() && !installed && server.downloaded.is_none();
+                let install_label = if installed {
+                    "Save and start".to_owned()
+                } else if server.connection.is_remote() {
+                    format!("Install on {}", server.connection.name())
+                } else {
+                    "Install and start".to_owned()
+                };
+                let action = if needs_download {
+                    Button::new("wizard-download")
+                        .label("Download package")
+                        .icon(ph("download-simple"))
+                        .primary()
+                        .loading(busy)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.server.update(cx, |server, cx| server.download(cx));
+                        }))
+                } else {
                     Button::new("wizard-install")
-                        .label(if self.server.read(cx).installed.is_some() {
-                            "Save and start"
-                        } else {
-                            "Install and start"
-                        })
+                        .label(install_label)
                         .icon(ph("rocket-launch"))
                         .primary()
+                        .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.onboarding = Some(Step::Installing);
                             this.submit(cx);
                         }))
-                        .into_any_element(),
-                ),
-            ),
+                };
+                (
+                    Some(back(Step::License, cx).into_any_element()),
+                    Some(action.into_any_element()),
+                )
+            }
             Step::Installing => (
                 (!busy).then(|| back(Step::Review, cx).into_any_element()),
-                (!busy).then(|| {
+                (!busy && !port_in_use).then(|| {
                     Button::new("wizard-retry")
                         .label("Try again")
                         .icon(ph("arrow-clockwise"))
@@ -801,6 +1076,17 @@ impl SetupView {
                 )
             }
         };
+        self.wizard_footer(step.width(), left, right, cx)
+    }
+
+    /// The bar under a setup screen, with `left` and `right` at its ends and any problem with the answers above them.
+    fn wizard_footer(
+        &self,
+        width: f32,
+        left: Option<AnyElement>,
+        right: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let problem = self.problem.as_ref().map(|problem| {
             error_alert(
                 "A few settings need attention",
@@ -816,7 +1102,7 @@ impl SetupView {
             h_flex().w_full().justify_center().px_8().py_4().child(
                 v_flex()
                     .w_full()
-                    .max_w(px(step.width()))
+                    .max_w(px(width))
                     .gap_3()
                     .children(problem)
                     .child(
