@@ -261,6 +261,7 @@ impl SetupView {
                     }
                 }),
                 cx.subscribe(&dashboard, |this, _, _: &OpenServerSettings, cx| {
+                    crate::trace::trace("OpenServerSettings");
                     if this.showing_content && this.onboarding.is_none() {
                         this.showing_content = false;
                         this.select(SetupSection::Server, cx);
@@ -741,6 +742,7 @@ impl SetupView {
     }
 
     fn select(&mut self, section: SetupSection, cx: &mut Context<Self>) {
+        crate::trace::trace(format!("select {section:?}"));
         self.section = section;
         self.showing_content = false;
         if section == SetupSection::Users && self.users_tab == UsersTab::People {
@@ -755,6 +757,7 @@ impl SetupView {
     }
 
     fn show_content(&mut self, cx: &mut Context<Self>) {
+        crate::trace::trace("show_content");
         self.showing_content = true;
         self.stop_following_logs();
         cx.notify();
@@ -1097,6 +1100,14 @@ impl SetupView {
     /// Opens the settings of the machine shown, or closes them again, as ⌘, does in a Mac app.
     /// An instance without settings of its own, such as a server added by address, opens the app settings instead.
     pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::trace::trace(format!(
+            "toggle_settings onboarding={:?} instance_inputs={} app_settings={} has_settings={} showing_content={}",
+            self.onboarding.is_some(),
+            self.instance_inputs.is_some(),
+            self.app_settings.is_some(),
+            self.has_settings(cx),
+            self.showing_content
+        ));
         if self.onboarding.is_some() {
             return;
         }
@@ -2987,6 +2998,29 @@ impl Render for SetupView {
             && self.instance_inputs.is_none()
             && self.app_settings.is_none()
             && self.showing_content;
+        {
+            static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+            let server = self.server.read(cx);
+            let state = format!(
+                "render shows_dashboard={shows_dashboard} onboarding={:?} needs_password={} sudo_dialog={} loading={} added={added} instance_inputs={} app_settings={} showing_content={} status={:?} activity={} configured={}",
+                self.onboarding.is_some(),
+                server.needs_password.is_some(),
+                self.sudo_dialog,
+                server.loading,
+                self.instance_inputs.is_some(),
+                self.app_settings.is_some(),
+                self.showing_content,
+                server.status,
+                server.activity.is_some(),
+                server.is_configured
+            );
+            if let Ok(mut last) = LAST.lock()
+                && last.as_deref() != Some(state.as_str())
+            {
+                crate::trace::trace(&state);
+                *last = Some(state);
+            }
+        }
         if !shows_dashboard {
             self.dashboard
                 .update(cx, |dashboard, cx| dashboard.hide_web(cx));

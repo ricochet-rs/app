@@ -115,7 +115,15 @@ impl DashboardView {
                         builder = builder.with_data_store_identifier(PROXIED_STORE);
                     }
                 }
-                WebView::build(builder, window, cx).map(|built| {
+                let built = WebView::build(builder, window, cx);
+                crate::trace::trace(format!(
+                    "webview build for {url}: {}",
+                    match &built {
+                        Ok(_) => "ok".to_string(),
+                        Err(error) => format!("failed: {error}"),
+                    }
+                ));
+                built.map(|built| {
                     let view = cx.new(|_| built);
                     slot.view = Some(view.clone());
                     slot.proxy = proxy.clone();
@@ -130,6 +138,11 @@ impl DashboardView {
                 return self.centered(div().child(message), cx).into_any_element();
             }
         };
+        crate::trace::trace(format!(
+            "web_page {url} covered={} visible={}",
+            self.covered,
+            view.read(cx).visible()
+        ));
         if proxy.is_some() {
             self.web.proxied.loaded = Some(url);
         } else {

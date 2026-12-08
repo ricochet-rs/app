@@ -313,6 +313,10 @@ impl DashboardView {
     // MARK: Loading
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        crate::trace::trace(format!(
+            "dashboard load active={:?}",
+            self.active_server(cx).map(|s| (s.url, s.managed))
+        ));
         self.load_generation += 1;
         let Some(server) = self.active_server(cx) else {
             self.content = Content::NoServer;
@@ -364,6 +368,7 @@ impl DashboardView {
                 if this.load_generation != generation {
                     return;
                 }
+                crate::trace::trace(format!("dashboard reached {:?}", result));
                 this.content = match result {
                     Ok(()) => Content::Web(server.url),
                     Err(message) => Content::Failed(message),
@@ -475,6 +480,27 @@ impl DashboardView {
     }
 
     fn body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        {
+            static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+            let state = format!(
+                "dashboard body content={} adding_server={}",
+                match &self.content {
+                    Content::NoServer => "NoServer".to_string(),
+                    Content::NotRunning => "NotRunning".to_string(),
+                    Content::NoUrl => "NoUrl".to_string(),
+                    Content::Loading => "Loading".to_string(),
+                    Content::Web(url) => format!("Web({url})"),
+                    Content::Failed(m) => format!("Failed({m})"),
+                },
+                self.adding_server
+            );
+            if let Ok(mut last) = LAST.lock()
+                && last.as_deref() != Some(state.as_str())
+            {
+                crate::trace::trace(&state);
+                *last = Some(state);
+            }
+        }
         if let Content::Web(url) = &self.content
             && !self.adding_server
         {

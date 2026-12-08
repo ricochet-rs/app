@@ -17,6 +17,7 @@ mod servers;
 mod service;
 mod settings;
 mod shell;
+mod trace;
 mod ui;
 mod updater;
 
