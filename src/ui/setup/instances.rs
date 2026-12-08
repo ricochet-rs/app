@@ -649,8 +649,13 @@ impl SetupView {
             Instance::Machine(_) if instance == shown => self.browser_url(cx),
             Instance::Machine(_) => None,
         };
-        let removable =
-            !matches!(instance, Instance::Machine(Connection::Local)) && instance != shown;
+        let kept_because = if matches!(instance, Instance::Machine(Connection::Local)) {
+            Some("This computer always stays in your list.")
+        } else if instance == shown {
+            Some("Switch to another instance to remove this one.")
+        } else {
+            None
+        };
         let muted = cx.theme().muted_foreground;
         let ring = cx.theme().ring;
         let hover = cx.theme().muted;
@@ -706,8 +711,18 @@ impl SetupView {
                                 });
                             },
                         ));
-                        if !removable {
-                            return menu;
+                        if let Some(reason) = kept_because {
+                            return menu.item(
+                                PopupMenuItem::element(move |_, cx| {
+                                    v_flex().py_1().w(px(220.0)).child("Remove").child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(reason),
+                                    )
+                                })
+                                .disabled(true),
+                            );
                         }
                         let (view, instance) = (view.clone(), instance.clone());
                         menu.item(PopupMenuItem::new("Remove").on_click(move |_, _, cx| {
