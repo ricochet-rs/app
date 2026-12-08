@@ -19,8 +19,8 @@ use crate::servers::Server;
 use crate::updater;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, Entity, FontWeight, ScrollHandle, Subscription,
-    Window, div, px,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, FontWeight, ScrollHandle, SharedString,
+    Subscription, Window, div, px,
 };
 use gpui_component::TitleBar;
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
@@ -29,6 +29,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::switch::Switch;
+use gpui_component::tooltip::TooltipDefaults;
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, IndexPath, Sizable, WindowExt as _, h_flex, v_flex,
 };
@@ -170,8 +171,18 @@ pub struct SetupView {
     reload_explorer_when_idle: bool,
     changing_role: bool,
     app_update: AppUpdate,
+    title_hint: TitleHint,
     subscriptions: Vec<Subscription>,
     row_subscriptions: Vec<Subscription>,
+}
+
+/// The hint beside the title-bar button under the pointer.
+#[derive(Default)]
+struct TitleHint {
+    hovered: Option<&'static str>,
+    /// Whether a hint shows, which stays set for a moment after the pointer leaves so the next button's hint shows at once.
+    shown: bool,
+    task: Option<gpui::Task<()>>,
 }
 
 impl SetupView {
@@ -251,6 +262,7 @@ impl SetupView {
             reload_explorer_when_idle: false,
             changing_role: false,
             app_update: AppUpdate::Current,
+            title_hint: TitleHint::default(),
             subscriptions: vec![
                 password_enter,
                 cx.observe(&dashboard, |_, _, cx| cx.notify()),
@@ -983,14 +995,18 @@ impl SetupView {
             .items_center()
             .child(self.machine_menu(cx))
             .children(self.browser_url(cx).map(|url| {
-                Button::new("open-in-browser")
-                    .icon(ph("arrow-square-out"))
-                    .tooltip("Open in browser")
-                    .ghost()
-                    .xsmall()
-                    .on_click(move |_, _, _| {
-                        let _ = open::that(&url);
-                    })
+                self.with_hint(
+                    "open-in-browser",
+                    "Open in browser",
+                    Button::new("open-in-browser")
+                        .icon(ph("arrow-square-out"))
+                        .ghost()
+                        .xsmall()
+                        .on_click(move |_, _, _| {
+                            let _ = open::that(&url);
+                        }),
+                    cx,
+                )
             }));
         if self.dashboard.read(cx).added_server().is_some() {
             return bar.child(div().flex_1()).child(self.settings_button(cx));
@@ -1054,30 +1070,42 @@ impl SetupView {
         .when(configured, |row| row.child(self.settings_button(cx)))
         .when(configured, |row| {
             row.child(if stopped {
-                Button::new("start")
-                    .icon(ph("play"))
-                    .tooltip("Start")
-                    .ghost()
-                    .xsmall()
-                    .disabled(busy)
-                    .on_click(act(|s, cx| s.start(cx)))
+                self.with_hint(
+                    "start",
+                    "Start",
+                    Button::new("start")
+                        .icon(ph("play"))
+                        .ghost()
+                        .xsmall()
+                        .disabled(busy)
+                        .on_click(act(|s, cx| s.start(cx))),
+                    cx,
+                )
             } else {
-                Button::new("stop")
-                    .icon(ph("stop"))
-                    .tooltip("Stop")
-                    .ghost()
-                    .xsmall()
-                    .disabled(busy)
-                    .on_click(act(|s, cx| s.stop(cx)))
+                self.with_hint(
+                    "stop",
+                    "Stop",
+                    Button::new("stop")
+                        .icon(ph("stop"))
+                        .ghost()
+                        .xsmall()
+                        .disabled(busy)
+                        .on_click(act(|s, cx| s.stop(cx))),
+                    cx,
+                )
             })
             .child(
-                Button::new("restart")
-                    .icon(ph("arrow-clockwise"))
-                    .tooltip("Restart")
-                    .ghost()
-                    .xsmall()
-                    .disabled(stopped || busy)
-                    .on_click(act(|s, cx| s.restart(cx))),
+                self.with_hint(
+                    "restart",
+                    "Restart",
+                    Button::new("restart")
+                        .icon(ph("arrow-clockwise"))
+                        .ghost()
+                        .xsmall()
+                        .disabled(stopped || busy)
+                        .on_click(act(|s, cx| s.restart(cx))),
+                    cx,
+                ),
             )
         })
     }
@@ -1121,28 +1149,109 @@ impl SetupView {
     }
 
     /// The title bar's settings button, which reads Done while the settings show.
-    fn settings_button(&self, cx: &mut Context<Self>) -> Button {
+    fn settings_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let shortcut = if cfg!(target_os = "macos") {
             "⌘,"
         } else {
             "Ctrl+,"
         };
         let open = self.instance_inputs.is_none() && !self.showing_content && self.has_settings(cx);
-        let button = if !open {
-            Button::new("settings")
+        let toggle = cx.listener(|this, _, window, cx| this.toggle_settings(window, cx));
+        if !open {
+            let button = Button::new("settings")
                 .icon(ph("gear-six"))
                 .label("Settings")
-                .tooltip(format!("Settings ({shortcut})"))
                 .outline()
+                .xsmall()
+                .on_click(toggle);
+            self.with_hint("settings", format!("Settings ({shortcut})"), button, cx)
+                .into_any_element()
         } else {
             Button::new("settings")
                 .icon(ph("check"))
                 .label("Done")
                 .primary()
+                .xsmall()
+                .on_click(toggle)
+                .into_any_element()
+        }
+    }
+
+    /// A title-bar button with `hint` beside it, which stands in for a tooltip because the web UI covers everything below the bar.
+    fn with_hint(
+        &self,
+        id: &'static str,
+        hint: impl Into<SharedString>,
+        button: Button,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let shown = self.title_hint.shown && self.title_hint.hovered == Some(id);
+        let theme = cx.theme();
+        let label = div()
+            .whitespace_nowrap()
+            .px_2()
+            .py_0p5()
+            .text_xs()
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_md()
+            .child(hint.into());
+        div()
+            .id(id)
+            .relative()
+            .flex()
+            .items_center()
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.hover_title_button(id, *hovered, cx)
+            }))
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.title_hint.shown = false;
+                this.title_hint.task = None;
+                cx.notify();
+            }))
+            .child(button)
+            .when(shown, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_full()
+                        .mr_1()
+                        .flex()
+                        .items_center()
+                        .child(label),
+                )
+            })
+    }
+
+    /// Shows the hint of the title-bar button under the pointer once it has rested there, at once while another hint just showed.
+    fn hover_title_button(&mut self, id: &'static str, hovered: bool, cx: &mut Context<Self>) {
+        let hint = &mut self.title_hint;
+        let delay = if hovered {
+            hint.hovered = Some(id);
+            if hint.shown {
+                hint.task = None;
+                cx.notify();
+                return;
+            }
+            TooltipDefaults::global(cx).show_delay()
+        } else if hint.hovered == Some(id) {
+            hint.hovered = None;
+            TooltipDefaults::global(cx).grace_period()
+        } else {
+            return;
         };
-        button
-            .xsmall()
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)))
+        hint.task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                this.title_hint.shown = hovered;
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     // MARK: Sidebar
