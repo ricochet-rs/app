@@ -88,7 +88,7 @@ fn main() {
                 },
                 ..Default::default()
             };
-            cx.open_window(options, |window, cx| {
+            let window = cx.open_window(options, |window, cx| {
                 ui::theme::apply(Some(window), cx);
                 window
                     .observe_window_appearance(|window, cx| ui::theme::apply(Some(window), cx))
@@ -107,8 +107,11 @@ fn main() {
                     });
                 });
                 cx.new(|cx| Root::new(view, window, cx))
+            });
+            cx.spawn(async move |_| {
+                window.await.expect("ricochet could not open its window");
             })
-            .expect("ricochet could not open its window");
+            .detach();
             cx.activate(true);
         });
 }

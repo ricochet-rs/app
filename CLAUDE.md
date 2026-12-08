@@ -137,7 +137,7 @@ Keep `mac.yaml` free of `depends_on`, and let it poll for the release, because C
 Never run `mac.yaml` for a `pull_request` event, because a pull request can come from a fork, and its code would run with the release token in reach.
 Build the AppImage on Debian bookworm, the oldest Debian that still gets security updates, because the glibc it links against sets the oldest distribution it runs on.
 Start a script in a Debian container with `set -eu`, never `-o pipefail`, because Crow runs it with dash.
-Cross-compile Windows with cargo-xwin and the `windows` Cargo profile, because no Windows agent exists and GPUI precompiles its Windows shaders only when it builds on Windows; that profile keeps the debug assertions of `gpui-pre-windows` on, which makes it compile them at run time.
+Cross-compile Windows with cargo-xwin, and hand the release build the shaders `just windows-shaders` compiles with the Windows SDK's `fxc.exe` under Wine through `GPUI_SHADERS_DIR`, because no Windows agent exists and GPUI compiles its Windows shaders only on Windows; a debug build gets empty placeholder shaders that draw nothing.
 Run `just lint-windows` beside `just lint`, in `test.yaml` too, because the Linux and macOS lints never compile the Windows-only code.
 Keep `linux.yaml` and `windows.yaml` depending on `release`, because `gh release upload` needs the release `release.yaml` creates.
 Write Crow metadata in brace form (`${CI_COMMIT_TAG}`) and shell-local variables bare or with `$$`, because Crow expands `${...}` before the shell runs, as ricochet's root `CLAUDE.md` explains.

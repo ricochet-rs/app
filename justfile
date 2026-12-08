@@ -1,6 +1,10 @@
 # Keep equal to RENV_VERSION in ricochet's utils/vendor-versions.sh.
 renv_version := "108c2445fa9691d9695f1a139dad91971c9952cb"
 
+# fxc.exe and its d3dcompiler_47.dll, from a cabinet of the Windows SDK 10.0.26100.9457 "Store Apps Tools" installer.
+fxc_cab_url := "https://download.visualstudio.microsoft.com/download/pr/8d9439fc-b60d-44e9-88b6-bae33b111f88/Win11Sdk/Sept2026Servicing26100/WindowsSDK261009457/Installers/69661e20556b3ca9456b946c2c881ddd.cab"
+fxc_cab_sha256 := "c473b6d1082d882e48b988312980f9220e1e622101e5bfe724eb3ab1d875b0f8"
+
 # cargo-xwin calls clang-cl, lld-link and llvm-lib by their plain names, which Homebrew and Debian keep off PATH.
 llvm_on_path := 'llvm=$(ls -d /opt/homebrew/opt/llvm/bin /usr/lib/llvm-*/bin 2>/dev/null | sort -V | tail -n 1 || true); if [ -n "$llvm" ]; then export PATH="$llvm:$PATH"; fi'
 
@@ -26,7 +30,41 @@ lint-windows:
     #!/usr/bin/env bash
     set -euo pipefail
     {{ llvm_on_path }}
-    cargo xwin clippy --profile windows --target x86_64-pc-windows-msvc --bins -- -D warnings
+    # A debug build gets placeholder shaders, which is enough for clippy.
+    cargo xwin clippy --target x86_64-pc-windows-msvc --bins -- -D warnings
+
+# Compile GPUI's Windows shaders into target/windows-shaders with the Windows SDK's fxc.exe under Wine (needs cabextract and wine)
+windows-shaders:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tools="$PWD/target/fxc"
+    out="$PWD/target/windows-shaders"
+    if [ ! -f "$tools/fxc.exe" ] || [ ! -f "$tools/d3dcompiler_47.dll" ]; then
+        mkdir -p "$tools"
+        curl -fsSL -o "$tools/sdk.cab" "{{ fxc_cab_url }}"
+        echo "{{ fxc_cab_sha256 }}  $tools/sdk.cab" | sha256sum -c --quiet
+        # The cabinet names its files by their key in the installer's File table.
+        cabextract -q -d "$tools" -F fil6dfaf6bbf56939fbab75b569ffa0fd41 "$tools/sdk.cab"
+        cabextract -q -d "$tools" -F fil0d3f984977487cd87127d614f654195b "$tools/sdk.cab"
+        mv "$tools/fil6dfaf6bbf56939fbab75b569ffa0fd41" "$tools/fxc.exe"
+        mv "$tools/fil0d3f984977487cd87127d614f654195b" "$tools/d3dcompiler_47.dll"
+        rm "$tools/sdk.cab"
+    fi
+    hlsl=$(cargo metadata --format-version 1 --filter-platform x86_64-pc-windows-msvc \
+        | grep -o '"manifest_path":"[^"]*/gpui-pre-d3d11-[^"]*"' | head -n 1 | cut -d'"' -f4)
+    hlsl="$(dirname "$hlsl")/src/shaders.hlsl"
+    windows_path() { local path="${1//\//\\}"; echo "Z:$path"; }
+    rm -rf "$out"
+    mkdir -p "$out"
+    # Wine's own d3dcompiler_47 is a reimplementation, so fxc loads the SDK's copy beside it.
+    export WINEPREFIX="$tools/wine" WINEDEBUG=-all WINEDLLOVERRIDES="d3dcompiler_47=n"
+    # Keep equal to SHADER_MODULES and SHADER_STAGES in gpui-pre-d3d11's build.rs.
+    for module in quad opaque_quad shadow path_tile underline monochrome_sprite subpixel_sprite polychrome_sprite; do
+        for stage in vertex:vs fragment:ps; do
+            wine "$tools/fxc.exe" /nologo /T "${stage#*:}_4_1" /E "${module}_${stage%:*}" \
+                /Fo "$(windows_path "$out/${module}_${stage#*:}.cso")" /O3 "$(windows_path "$hlsl")" >/dev/null
+        done
+    done
 
 # Run the tests
 test:
@@ -105,15 +143,16 @@ appimage version="0.0.0":
     mv ricochet-*-x86_64.AppImage "dist/ricochet-{{ version }}-x86_64.AppImage"
 
 # Package dist/ricochet-<version>-windows-x86_64.zip with the service launcher and renv, cross-compiled with cargo-xwin
-windows version="0.0.0": renv
+windows version="0.0.0": renv windows-shaders
     #!/usr/bin/env bash
     set -euo pipefail
     {{ llvm_on_path }}
-    RICOCHET_APP_VERSION="{{ version }}" cargo xwin build --profile windows --target x86_64-pc-windows-msvc --bins
+    RICOCHET_APP_VERSION="{{ version }}" GPUI_SHADERS_DIR="$PWD/target/windows-shaders" \
+        cargo xwin build --release --target x86_64-pc-windows-msvc --bins
     stage=$(mktemp -d)
     trap 'rm -rf "$stage"' EXIT
-    cp target/x86_64-pc-windows-msvc/windows/ricochet-app.exe "$stage/ricochet.exe"
-    cp target/x86_64-pc-windows-msvc/windows/ricochet-launcher.exe "$stage/ricochet-launcher.exe"
+    cp target/x86_64-pc-windows-msvc/release/ricochet-app.exe "$stage/ricochet.exe"
+    cp target/x86_64-pc-windows-msvc/release/ricochet-launcher.exe "$stage/ricochet-launcher.exe"
     cp "dist/renv-{{ renv_version }}.tar.gz" "$stage/renv.tar.gz"
     out="$PWD/dist/ricochet-{{ version }}-windows-x86_64.zip"
     rm -f "$out"
