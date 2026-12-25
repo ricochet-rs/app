@@ -1,4 +1,4 @@
-# Cross-compiles the Windows app on the Linux agent with cargo-xwin, zips it with renv, and attaches it to the release from release.yaml.
+# Cross-compiles the Windows app on the Linux agent with cargo-xwin, signs it, zips it with renv, and attaches it to the release from release.yaml.
 clone:
   git:
     image: codefloe.com/crow-plugins/clone:1.3.1
@@ -15,22 +15,58 @@ labels:
   agent: thumper
 
 steps:
-  'Build the Windows zip':
+  'Build the Windows executables':
     image: reg.ricochet.rs/docker.io/library/rust:1-bookworm
     commands:
       - apt-get update -qq
-      - apt-get install -y -qq --no-install-recommends clang lld llvm zip curl cabextract wine wine64
+      - apt-get install -y -qq --no-install-recommends clang lld llvm curl cabextract wine wine64
       - cargo install cargo-xwin --locked
       - curl -fsSL https://just.systems/install.sh | bash -s -- --tag 1.43.0 --to /usr/local/bin
       - |
         set -eu
         VERSION="${CI_COMMIT_TAG#v}"
-        just windows "$VERSION"
+        just windows-exes "$VERSION"
+
+  # Runs nothing from the workspace, because a dependency's build script could have changed any file there to read the secret.
+  'Sign the Windows executables':
+    image: reg.ricochet.rs/docker.io/library/debian:bookworm
+    depends_on:
+      - 'Build the Windows executables'
+    environment:
+      AZURE_TENANT_ID: 8d79c76c-429c-4a09-ab61-09ea964c3b94
+      AZURE_CLIENT_ID: 9ff6d784-addb-48a6-86e8-074ab838abec
+      AZURE_CLIENT_SECRET:
+        from_secret: azure_signing_client_secret
+    commands:
+      - apt-get update -qq
+      - apt-get install -y -qq --no-install-recommends ca-certificates curl default-jre-headless
+      - curl -fsSL -o /tmp/jsign.jar https://github.com/ebourg/jsign/releases/download/7.7/jsign-7.7.jar
+      - echo "61045bff112a523422fc0a8aa90b45c3606666608ad07b180809adc25dea4db1  /tmp/jsign.jar" | sha256sum -c
+      # Without --storepass, jsign reads the AZURE_* variables, which keeps the secret off its command line.
+      - |
+        set -eu
+        bin="$PWD/target/x86_64-pc-windows-msvc/release"
+        cd /tmp
+        java -jar /tmp/jsign.jar --storetype TRUSTEDSIGNING --keystore eus.codesigning.azure.net --alias ricochet/ricochet \
+          --name ricochet --url https://ricochet.rs "$bin/ricochet-app.exe" "$bin/ricochet-launcher.exe"
+
+  'Zip the Windows executables':
+    image: reg.ricochet.rs/docker.io/library/debian:bookworm
+    depends_on:
+      - 'Sign the Windows executables'
+    commands:
+      - apt-get update -qq
+      - apt-get install -y -qq --no-install-recommends ca-certificates curl zip
+      - curl -fsSL https://just.systems/install.sh | bash -s -- --tag 1.43.0 --to /usr/local/bin
+      - |
+        set -eu
+        VERSION="${CI_COMMIT_TAG#v}"
+        just windows-zip "$VERSION"
 
   'Attach the Windows zip':
     image: reg.ricochet.rs/docker.io/library/alpine:3.25
     depends_on:
-      - 'Build the Windows zip'
+      - 'Zip the Windows executables'
     environment:
       GITHUB_TOKEN:
         from_secret: ricochet_issue_token

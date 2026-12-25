@@ -142,13 +142,21 @@ appimage version="0.0.0":
         --output appimage
     mv ricochet-*-x86_64.AppImage "dist/ricochet-{{ version }}-x86_64.AppImage"
 
-# Package dist/ricochet-<version>-windows-x86_64.zip with the service launcher and renv, cross-compiled with cargo-xwin
-windows version="0.0.0": renv windows-shaders
+# Build dist/ricochet-<version>-windows-x86_64.zip without signing it
+windows version="0.0.0": (windows-exes version) (windows-zip version)
+
+# Compile the Windows app and service launcher, cross-compiled with cargo-xwin
+windows-exes version="0.0.0": windows-shaders
     #!/usr/bin/env bash
     set -euo pipefail
     {{ llvm_on_path }}
     RICOCHET_APP_VERSION="{{ version }}" GPUI_SHADERS_DIR="$PWD/target/windows-shaders" \
         cargo xwin build --release --target x86_64-pc-windows-msvc --bins
+
+# Package the compiled Windows executables and renv as dist/ricochet-<version>-windows-x86_64.zip
+windows-zip version="0.0.0": renv
+    #!/usr/bin/env bash
+    set -euo pipefail
     stage=$(mktemp -d)
     trap 'rm -rf "$stage"' EXIT
     cp target/x86_64-pc-windows-msvc/release/ricochet-app.exe "$stage/ricochet.exe"
