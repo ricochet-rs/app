@@ -9,10 +9,10 @@ chrono = "0.4.45"
 dirs = "7.0.0"
 flate2 = "1.1.11"
 futures = "0.3.34"
-gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui = "=0.3.0"
 gpui-component = "1.0.0"
 gpui-kit-assets = "1.0.0"
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 # The server's web UI runs in the system's webview: WKWebView on macOS, WebView2 on Windows and WebKitGTK on Linux.
 gpui-webview = "1.0.0"
 wry = { version = "0.57.4", default-features = false }

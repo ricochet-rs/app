@@ -51,14 +51,14 @@ windows-shaders:
         rm "$tools/sdk.cab"
     fi
     hlsl=$(cargo metadata --format-version 1 --filter-platform x86_64-pc-windows-msvc \
-        | grep -o '"manifest_path":"[^"]*/gpui-pre-d3d11-[^"]*"' | head -n 1 | cut -d'"' -f4)
+        | grep -o '"manifest_path":"[^"]*/gpui_renderer_d3d11-[^"]*"' | head -n 1 | cut -d'"' -f4)
     hlsl="$(dirname "$hlsl")/src/shaders.hlsl"
     windows_path() { local path="${1//\//\\}"; echo "Z:$path"; }
     rm -rf "$out"
     mkdir -p "$out"
     # Wine's own d3dcompiler_47 is a reimplementation, so fxc loads the SDK's copy beside it.
     export WINEPREFIX="$tools/wine" WINEDEBUG=-all WINEDLLOVERRIDES="d3dcompiler_47=n"
-    # Keep equal to SHADER_MODULES and SHADER_STAGES in gpui-pre-d3d11's build.rs.
+    # Keep equal to SHADER_MODULES and SHADER_STAGES in gpui_renderer_d3d11's build.rs.
     for module in quad opaque_quad shadow path_tile underline monochrome_sprite subpixel_sprite polychrome_sprite; do
         for stage in vertex:vs fragment:ps; do
             wine "$tools/fxc.exe" /nologo /T "${stage#*:}_4_1" /E "${module}_${stage%:*}" \
