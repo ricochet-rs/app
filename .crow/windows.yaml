@@ -29,7 +29,7 @@ steps:
 
   # Runs nothing from the workspace, because a dependency's build script could have changed any file there to read the secret.
   'Sign the Windows executables':
-    image: reg.ricochet.rs/docker.io/library/debian:bookworm
+    image: reg.ricochet.rs/docker.io/library/debian:trixie
     depends_on:
       - 'Build the Windows executables'
     environment:
@@ -51,7 +51,7 @@ steps:
           --name ricochet --url https://ricochet.rs "$bin/ricochet-app.exe" "$bin/ricochet-launcher.exe"
 
   'Zip the Windows executables':
-    image: reg.ricochet.rs/docker.io/library/debian:bookworm
+    image: reg.ricochet.rs/docker.io/library/debian:trixie
     depends_on:
       - 'Sign the Windows executables'
     commands:
